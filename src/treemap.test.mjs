@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { squarify, treemapExplorerTarget } from "./treemap.ts";
+import { layoutTreemapItems, squarify, treemapExplorerTarget } from "./treemap.ts";
 
 test("treemap areas conserve the canvas and follow their input weights", () => {
   const weights = [50, 30, 15, 5];
@@ -24,6 +24,20 @@ test("zero weight entries reserve no tile and invalid geometry is rejected", () 
   assert.equal(rects.length, 3);
   assert.deepEqual(squarify([1], 0, 0, 0, 100), []);
   assert.deepEqual(squarify([NaN], 0, 0, 100, 100), []);
+});
+
+test("small direct files such as pack.mcmeta remain visible in a short treemap tile", () => {
+  const items = [
+    { key: "pack.png", name: "pack.png", sizeBytes: 80 },
+    { key: "assets", name: "assets", sizeBytes: 64 },
+    { key: "pack.mcmeta", name: "pack.mcmeta", sizeBytes: 20 },
+  ];
+  const tiles = layoutTreemapItems(items, 1000, 360);
+  const metadataTile = tiles.find(({ item }) => item.name === "pack.mcmeta");
+  assert.ok(metadataTile, "the positive-size direct file should receive a tile");
+  assert.ok(metadataTile.rect.w > 0 && metadataTile.rect.h > 0);
+  assert.equal(metadataTile.compact, true, "short tiles show the filename without clipped secondary text");
+  assert.deepEqual(tiles.map(({ item }) => item.name), ["pack.png", "assets", "pack.mcmeta"]);
 });
 
 test("a direct file tile opens its containing folder with that exact file selected", () => {

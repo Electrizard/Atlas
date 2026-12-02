@@ -238,6 +238,8 @@ body { min-width: 360px; }
 .treemap-tile:hover, .treemap-tile:focus-visible { z-index: 1; filter: brightness(1.24); border-color: #f3eee1; }
 .treemap-tile strong { max-width: 100%; overflow: hidden; font-size: clamp(9px, 1vw, 14px); font-weight: 650; text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 1px 4px #0009; }
 .treemap-tile span { max-width: 100%; overflow: hidden; margin-top: 4px; color: #fffC; font-size: clamp(8px, .75vw, 11px); text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 1px 4px #0009; }
+.treemap-tile.is-compact { padding: 4px 7px; }
+.treemap-tile.is-compact span { display: none; }
 .map-legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }.map-legend > span { flex: 1; min-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dashboard-root-list { border-top: 1px solid var(--line-soft); }.dashboard-root { width: 100%; min-height: 49px; display: grid; grid-template-columns: 20px minmax(0,1fr) auto 18px; align-items: center; gap: 12px; padding: 0 7px; border: 0; border-bottom: 1px solid var(--line-soft); background: transparent; color: #aeb2ae; text-align: left; cursor: pointer; }.dashboard-root:hover { background: #111315; color: var(--text); }.dashboard-root > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }.dashboard-root small { color: #7b817e; font-size: 9px; }
 .search-result { grid-template-columns: 35px minmax(0,1fr) 150px auto; }.search-open-action { white-space: nowrap; }

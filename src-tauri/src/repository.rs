@@ -1440,6 +1440,13 @@ mod tests {
             .unwrap();
         assert_eq!(image_tile.item_kind, "file");
         assert_eq!(image_tile.category, "Images");
+        let metadata_tile = map
+            .items
+            .iter()
+            .find(|item| item.name == "pack.mcmeta")
+            .unwrap();
+        assert_eq!(metadata_tile.item_kind, "file");
+        assert_eq!(metadata_tile.size_bytes, 20);
     }
 
     #[test]

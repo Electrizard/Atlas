@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { isTauri, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { squarify, treemapExplorerTarget } from "./treemap";
+import { layoutTreemapItems, treemapExplorerTarget } from "./treemap";
 import "./App.css";
 
 type Section = "Overview" | "Explorer" | "Intelligence" | "Assistant" | "Activity" | "Settings";
@@ -342,11 +342,9 @@ function Stat({ label, value, note }: { label: string; value: string; note: stri
 
 function TreemapView({ map, onChoose }: { map: TreemapSummary; onChoose: (item: TreemapItem) => void }) {
   const colors: Record<string, string> = { Documents: "#cf815f", Images: "#cb6c78", Video: "#9b6ad0", Audio: "#4ba5b0", Archives: "#c69a4d", Code: "#568cca", "Other files": "#768b53", directory: "#497d9b", other: "#68737e" };
-  const items = map.items.filter((item) => item.sizeBytes > 0);
-  const total = items.reduce((sum, item) => sum + item.sizeBytes, 0);
-  const rects = squarify(items.map((item) => item.sizeBytes / total), 0, 0, 1000, 360);
+  const tiles = layoutTreemapItems(map.items, 1000, 360);
   return <div className="real-treemap" role="group" aria-label="Storage treemap. Tile area is proportional to indexed bytes.">
-    {items.map((item, index) => { const rect = rects[index]; return <button key={item.key} className={`treemap-tile${item.itemKind === "directory" ? " is-directory" : ""}`} style={{ left: `${rect.x / 10}%`, top: `${rect.y / 3.6}%`, width: `${rect.w / 10}%`, height: `${rect.h / 3.6}%`, background: colors[item.category] ?? colors.other }} title={`${item.name} · ${formatBytes(item.sizeBytes)} · ${item.itemCount.toLocaleString()} files`} onClick={() => onChoose(item)}><strong>{item.name}</strong><span>{formatBytes(item.sizeBytes)} · {item.itemCount.toLocaleString()} files</span></button>; })}
+    {tiles.map(({ item, rect, compact }) => <button key={item.key} className={`treemap-tile${item.itemKind === "directory" ? " is-directory" : ""}${compact ? " is-compact" : ""}`} style={{ left: `${rect.x / 10}%`, top: `${rect.y / 3.6}%`, width: `${rect.w / 10}%`, height: `${rect.h / 3.6}%`, background: colors[item.category] ?? colors.other }} title={`${item.name} · ${formatBytes(item.sizeBytes)} · ${item.itemCount.toLocaleString()} files`} onClick={() => onChoose(item)}><strong>{item.name}</strong><span>{formatBytes(item.sizeBytes)} · {item.itemCount.toLocaleString()} files</span></button>)}
   </div>;
 }
 

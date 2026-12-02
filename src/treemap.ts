@@ -1,4 +1,5 @@
 export type Rect = { x: number; y: number; w: number; h: number };
+export type TreemapTile<T> = { item: T; rect: Rect; compact: boolean };
 export type TreemapExplorerTarget = { rootId: number; path: string; highlight?: string };
 
 export function treemapExplorerTarget(
@@ -11,6 +12,17 @@ export function treemapExplorerTarget(
     path: directoryPath,
     ...(item.itemKind === "file" && item.canonicalPath ? { highlight: item.canonicalPath } : {}),
   };
+}
+
+/** Preserve every positive-size direct entry and compact labels when its tile is short. */
+export function layoutTreemapItems<T extends { sizeBytes: number }>(items: T[], width: number, height: number): TreemapTile<T>[] {
+  const visible = items.filter((item) => item.sizeBytes > 0);
+  const total = visible.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const rects = squarify(visible.map((item) => item.sizeBytes / total), 0, 0, width, height);
+  return visible.flatMap((item, index) => {
+    const rect = rects[index];
+    return rect ? [{ item, rect, compact: rect.h < 58 }] : [];
+  });
 }
 
 /** Squarified treemap rectangles for a bounded set of positive weights. */
