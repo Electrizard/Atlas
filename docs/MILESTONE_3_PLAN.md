@@ -1,19 +1,19 @@
 # Milestone 3 — Core Interface Plan
 
-**Status:** Proposed; implementation has not started.
+**Status:** Complete and verified (2026-12-02).
 
 ## Goal
 
 Turn the existing shell into a useful daily interface by connecting real indexed metadata to the dashboard, Explorer, and storage treemap. Reuse the Milestone 2 SQLite repository and global search. Keep the near-black visual system, show honest empty/partial states, and never load the full index into the frontend.
 
-## Current implementation
+## Delivered implementation
 
-- The React shell, navigation, near-black tokens, typography, surfaces, and responsive styles are in place.
-- The Overview has honest first-scan placeholders and an illustrative treemap color preview. Its statistics and location count are static; it does not read indexed data.
-- Settings manages selected roots and exclusions, per-root content preference, and scan start/cancel/progress.
-- Rust stores file and directory metadata, scan coverage, and filesystem identity. The repository already has `list_directory_page` with stable keyset pagination capped at 500 rows, but no Tauri command or Explorer UI calls it yet.
-- The global Search panel is functional: it uses FTS5 and metadata filters, returns bounded pages and coverage, and exposes result paths. Search results do not yet navigate into Explorer.
-- Explorer, Intelligence, Assistant, and Activity are navigation placeholders. There is no real treemap, dashboard summary command, or directory breadcrumb API.
+- Rust exposes a live dashboard snapshot with present file bytes/count, directory count, largest file, active roots, and per-root coverage.
+- A version 3 migration adds a `(root_id, relative_path, entry_state, entry_kind)` index for bounded subtree summaries; SQLite remains authoritative.
+- Explorer has location selection, hierarchical breadcrumbs, extension filtering, directory navigation, metadata rows, and stable 100-entry pages. File rows are read-only.
+- The treemap summarizes immediate directories and file-type groups in SQLite, returns the largest 24 plus an exact `Other` remainder, and drills into directories. Zero-byte entries remain accessible in Explorer without fabricated tile area.
+- Global Search retains its FTS5 path and opens a result's parent in Explorer with the match highlighted.
+- Empty, never-scanned, partial, loading, and database-error states use real coverage and index data. No scan starts automatically.
 
 ## Prioritized implementation stages
 

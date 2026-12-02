@@ -193,7 +193,8 @@ pub struct ScanProgress {
     pub entries_skipped: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DirectoryChild {
     pub entry_id: i64,
     pub entry_kind: EntryKind,
@@ -203,6 +204,47 @@ pub struct DirectoryChild {
     pub extension: Option<String>,
     pub size_bytes: Option<i64>,
     pub modified_at_ns: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSnapshot {
+    pub indexed_bytes: i64,
+    pub file_count: i64,
+    pub directory_count: i64,
+    pub largest_file: Option<SearchResult>,
+    pub roots: Vec<SelectedRoot>,
+    pub coverage: Vec<SearchCoverage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreemapItem {
+    pub key: String,
+    pub name: String,
+    pub item_kind: String,
+    pub category: String,
+    pub size_bytes: i64,
+    pub item_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreemapSummary {
+    pub root_id: i64,
+    pub directory_path: String,
+    pub total_bytes: i64,
+    pub file_count: i64,
+    pub items: Vec<TreemapItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPage {
+    pub results: Vec<DirectoryChild>,
+    pub next_name: Option<String>,
+    pub next_entry_id: Option<i64>,
+    pub has_more: bool,
 }
 
 pub fn add_selected_root(
@@ -467,6 +509,226 @@ pub fn list_directory_page(
         },
     )?;
     rows.collect()
+}
+
+pub fn directory_page(
+    connection: &rusqlite::Connection,
+    root_id: i64,
+    parent_path_key: Option<&str>,
+    after_name: Option<&str>,
+    after_entry_id: Option<i64>,
+    limit: u32,
+    extension: Option<&str>,
+) -> rusqlite::Result<DirectoryPage> {
+    let limit = limit.clamp(1, 200) as usize;
+    let mut statement = connection.prepare(
+        "SELECT entry_id, entry_kind, name, canonical_path, relative_path, extension, size_bytes, modified_at_ns
+         FROM indexed_entries WHERE root_id = ?1 AND entry_state = 'present'
+           AND ((?2 IS NULL AND parent_path_key IS NULL) OR parent_path_key = ?2)
+           AND (?3 IS NULL OR entry_kind = 'directory' OR lower(extension) = lower(?3))
+           AND (?4 IS NULL OR name COLLATE NOCASE > ?4 OR (name COLLATE NOCASE = ?4 AND entry_id > ?5))
+         ORDER BY name COLLATE NOCASE, entry_id LIMIT ?6",
+    )?;
+    let rows = statement.query_map(
+        params![
+            root_id,
+            parent_path_key,
+            extension,
+            after_name,
+            after_entry_id.unwrap_or(0),
+            (limit + 1) as u32
+        ],
+        |row| {
+            let kind: String = row.get(1)?;
+            Ok(DirectoryChild {
+                entry_id: row.get(0)?,
+                entry_kind: if kind == "directory" {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                },
+                name: row.get(2)?,
+                canonical_path: row.get(3)?,
+                relative_path: row.get(4)?,
+                extension: row.get(5)?,
+                size_bytes: row.get(6)?,
+                modified_at_ns: row.get(7)?,
+            })
+        },
+    )?;
+    let mut results = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = results.len() > limit;
+    if has_more {
+        results.truncate(limit);
+    }
+    let last = results.last();
+    Ok(DirectoryPage {
+        next_name: if has_more {
+            last.map(|row| row.name.clone())
+        } else {
+            None
+        },
+        next_entry_id: if has_more {
+            last.map(|row| row.entry_id)
+        } else {
+            None
+        },
+        results,
+        has_more,
+    })
+}
+
+pub fn validate_directory_path(
+    connection: &rusqlite::Connection,
+    root_id: i64,
+    path_key: &str,
+) -> rusqlite::Result<bool> {
+    let root_key: Option<String> = connection
+        .query_row(
+            "SELECT path_key FROM selected_roots WHERE root_id = ?1 AND is_active = 1",
+            [root_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(root_key) = root_key else {
+        return Ok(false);
+    };
+    if root_key == path_key {
+        return Ok(true);
+    }
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM indexed_entries WHERE root_id = ?1 AND path_key = ?2 AND entry_kind = 'directory' AND entry_state = 'present')",
+        params![root_id, path_key], |row| row.get(0),
+    )
+}
+
+pub fn dashboard_snapshot(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<DashboardSnapshot> {
+    let (indexed_bytes, file_count, directory_count) = connection.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN entry_kind = 'file' THEN COALESCE(size_bytes, 0) ELSE 0 END), 0),
+                COALESCE(SUM(entry_kind = 'file'), 0), COALESCE(SUM(entry_kind = 'directory'), 0)
+         FROM indexed_entries e JOIN selected_roots r ON r.root_id = e.root_id
+         WHERE r.is_active = 1 AND e.entry_state = 'present'",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let largest_file = connection
+        .query_row(
+            "SELECT e.entry_id, e.root_id, r.canonical_path, e.entry_kind, e.canonical_path,
+                e.relative_path, e.name, e.extension, e.size_bytes, e.modified_at_ns, 0
+         FROM indexed_entries e JOIN selected_roots r ON r.root_id = e.root_id
+         WHERE r.is_active = 1 AND e.entry_state = 'present' AND e.entry_kind = 'file'
+         ORDER BY e.size_bytes DESC, e.root_id, e.entry_id LIMIT 1",
+            [],
+            |row| {
+                Ok(SearchResult {
+                    entry_id: row.get(0)?,
+                    root_id: row.get(1)?,
+                    root_path: row.get(2)?,
+                    entry_kind: EntryKind::File,
+                    canonical_path: row.get(4)?,
+                    relative_path: row.get(5)?,
+                    name: row.get(6)?,
+                    extension: row.get(7)?,
+                    size_bytes: row.get(8)?,
+                    modified_at_ns: row.get(9)?,
+                    match_rank: 0,
+                })
+            },
+        )
+        .optional()?;
+    Ok(DashboardSnapshot {
+        indexed_bytes,
+        file_count,
+        directory_count,
+        largest_file,
+        roots: list_selected_roots(connection)?,
+        coverage: get_search_coverage(connection)?,
+    })
+}
+
+/// Aggregates file bytes into immediate child directories and file-type groups. Only the
+/// largest 24 groups cross the IPC boundary; remaining bytes are preserved in an Other tile.
+pub fn treemap_summary(
+    connection: &rusqlite::Connection,
+    root_id: i64,
+    directory_path_key: Option<&str>,
+    directory_path: &str,
+) -> rusqlite::Result<TreemapSummary> {
+    let relative_prefix: String = if let Some(path_key) = directory_path_key {
+        connection.query_row(
+            "SELECT relative_path FROM indexed_entries WHERE root_id = ?1 AND path_key = ?2 AND entry_kind = 'directory' AND entry_state = 'present'",
+            params![root_id, path_key], |row| row.get(0),
+        )?
+    } else {
+        String::new()
+    };
+    let prefix = if relative_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{}\\", relative_prefix.replace('/', "\\"))
+    };
+    let (total_bytes, file_count): (i64, i64) = connection.query_row(
+        "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)),0), COUNT(*) FROM indexed_entries
+         WHERE root_id = ?1 AND entry_state = 'present' AND entry_kind = 'file'
+           AND (?2 = '' OR (relative_path >= ?2 AND relative_path < ?3))",
+        params![root_id, prefix, format!("{}\u{10ffff}", prefix)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut statement = connection.prepare(
+        "WITH scoped AS (
+           SELECT COALESCE(size_bytes,0) AS bytes,
+             CASE WHEN instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) > 0
+               THEN 'directory' ELSE 'file' END AS item_kind,
+             CASE WHEN instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) > 0
+               THEN substr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), 1,
+                    instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) - 1)
+               ELSE CASE
+                 WHEN lower(COALESCE(extension,'')) IN ('jpg','jpeg','png','gif','webp','bmp','tif','tiff','heic','raw') THEN 'Images'
+                 WHEN lower(COALESCE(extension,'')) IN ('mp4','mov','mkv','avi','webm','wmv') THEN 'Video'
+                 WHEN lower(COALESCE(extension,'')) IN ('mp3','wav','flac','aac','m4a','ogg') THEN 'Audio'
+                 WHEN lower(COALESCE(extension,'')) IN ('zip','7z','rar','gz','tar','bz2') THEN 'Archives'
+                 WHEN lower(COALESCE(extension,'')) IN ('pdf','doc','docx','txt','rtf','md','xls','xlsx','ppt','pptx','csv') THEN 'Documents'
+                 WHEN lower(COALESCE(extension,'')) IN ('rs','ts','tsx','js','jsx','py','c','cpp','h','cs','go','java','html','css','json','sql') THEN 'Code'
+                 ELSE 'Other files' END END AS name,
+             relative_path
+           FROM indexed_entries WHERE root_id = ?1 AND entry_state = 'present' AND entry_kind = 'file'
+             AND (?2 = '' OR (relative_path >= ?2 AND relative_path < ?3))
+         ), grouped AS (
+           SELECT item_kind, name, SUM(bytes) AS size_bytes, COUNT(*) AS item_count,
+             CASE WHEN item_kind = 'directory' THEN ?2 || name ELSE 'file:' || name END AS item_key
+           FROM scoped GROUP BY item_kind, name
+         ), ranked AS (
+           SELECT *, ROW_NUMBER() OVER (ORDER BY size_bytes DESC, item_kind, name COLLATE NOCASE) AS rank
+           FROM grouped
+         ), chosen AS (SELECT * FROM ranked WHERE rank <= 24), remainder AS (
+           SELECT SUM(size_bytes) AS size_bytes, SUM(item_count) AS item_count FROM ranked WHERE rank > 24
+         )
+         SELECT item_key, name, item_kind, CASE WHEN item_kind = 'directory' THEN 'directory' ELSE name END,
+                size_bytes, item_count FROM chosen
+         UNION ALL SELECT 'other', 'Other', 'other', 'other', size_bytes, item_count FROM remainder WHERE COALESCE(size_bytes,0) > 0
+         ORDER BY 5 DESC, 1",
+    )?;
+    let rows = statement.query_map(
+        params![root_id, prefix, format!("{}\u{10ffff}", prefix)],
+        |row| {
+            Ok(TreemapItem {
+                key: row.get(0)?,
+                name: row.get(1)?,
+                item_kind: row.get(2)?,
+                category: row.get(3)?,
+                size_bytes: row.get(4)?,
+                item_count: row.get(5)?,
+            })
+        },
+    )?;
+    Ok(TreemapSummary {
+        root_id,
+        directory_path: directory_path.to_string(),
+        total_bytes,
+        file_count,
+        items: rows.collect::<rusqlite::Result<_>>()?,
+    })
 }
 
 pub fn get_search_coverage(
@@ -963,9 +1225,10 @@ mod tests {
 
     use super::{
         EntryKind, EntryMetadata, ScanOutcome, ScanProgress, SearchRequest, SearchSort,
-        UpsertCounts, add_exclusion, add_selected_root, begin_scan, finish_scan,
-        list_directory_page, list_exclusions, remove_exclusion, remove_selected_root,
-        search_entries, set_content_index_enabled, upsert_entries,
+        UpsertCounts, add_exclusion, add_selected_root, begin_scan, dashboard_snapshot,
+        directory_page, finish_scan, list_directory_page, list_exclusions, remove_exclusion,
+        remove_selected_root, search_entries, set_content_index_enabled, treemap_summary,
+        upsert_entries, validate_directory_path,
     };
 
     fn test_db() -> Connection {
@@ -1018,6 +1281,138 @@ mod tests {
         let roots = super::list_selected_roots(&connection).unwrap();
         assert!(roots[0].content_index_enabled);
         assert!(!roots[1].content_index_enabled);
+    }
+
+    #[test]
+    fn empty_dashboard_reports_zero_totals_without_requiring_file_rows() {
+        let connection = test_db();
+        let summary = dashboard_snapshot(&connection).unwrap();
+        assert_eq!(summary.indexed_bytes, 0);
+        assert_eq!(summary.file_count, 0);
+        assert_eq!(summary.directory_count, 0);
+        assert!(summary.largest_file.is_none());
+        assert!(summary.roots.is_empty());
+    }
+
+    #[test]
+    fn dashboard_and_treemap_aggregate_only_present_files_without_double_counting_directories() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let mut folder = entry(
+            "C:\\fixture\\docs",
+            "docs",
+            "docs",
+            EntryKind::Directory,
+            None,
+        );
+        folder.size_bytes = None;
+        let a = entry(
+            "C:\\fixture\\docs\\guide.pdf",
+            "docs\\guide.pdf",
+            "guide.pdf",
+            EntryKind::File,
+            None,
+        );
+        let b = entry(
+            "C:\\fixture\\notes.txt",
+            "notes.txt",
+            "notes.txt",
+            EntryKind::File,
+            None,
+        );
+        let mut a = a;
+        a.size_bytes = Some(120);
+        let mut b = b;
+        b.size_bytes = Some(80);
+        upsert_entries(&mut connection, scan, &[folder, a, b]).unwrap();
+        finish_scan(
+            &mut connection,
+            scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+
+        let snapshot = dashboard_snapshot(&connection).unwrap();
+        assert_eq!(snapshot.indexed_bytes, 200);
+        assert_eq!(snapshot.file_count, 2);
+        assert_eq!(snapshot.directory_count, 1);
+        assert_eq!(snapshot.largest_file.unwrap().name, "guide.pdf");
+
+        let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
+        assert_eq!(map.total_bytes, 200);
+        assert_eq!(map.file_count, 2);
+        let folder_tile = map.items.iter().find(|item| item.name == "docs").unwrap();
+        assert_eq!(folder_tile.item_kind, "directory");
+        assert_eq!(folder_tile.size_bytes, 120);
+        let docs_map = treemap_summary(
+            &connection,
+            root.root_id,
+            Some("c:\\fixture\\docs"),
+            "C:\\fixture\\docs",
+        )
+        .unwrap();
+        assert_eq!(docs_map.total_bytes, 120);
+        assert_eq!(
+            docs_map
+                .items
+                .iter()
+                .map(|item| item.size_bytes)
+                .sum::<i64>(),
+            docs_map.total_bytes
+        );
+    }
+
+    #[test]
+    fn directory_pages_are_bounded_filtered_and_validate_only_indexed_directories() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let mut rows = Vec::new();
+        for n in 0..4 {
+            let name = format!("item{n}.txt");
+            let path = format!("C:\\fixture\\{name}");
+            let mut row = entry(&path, &name, &name, EntryKind::File, None);
+            row.size_bytes = Some(n);
+            rows.push(row);
+        }
+        upsert_entries(&mut connection, scan, &rows).unwrap();
+        finish_scan(
+            &mut connection,
+            scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+        let first = directory_page(
+            &connection,
+            root.root_id,
+            Some("c:\\fixture"),
+            None,
+            None,
+            2,
+            Some("txt"),
+        )
+        .unwrap();
+        assert_eq!(first.results.len(), 2);
+        assert!(first.has_more);
+        let second = directory_page(
+            &connection,
+            root.root_id,
+            Some("c:\\fixture"),
+            first.next_name.as_deref(),
+            first.next_entry_id,
+            2,
+            Some("txt"),
+        )
+        .unwrap();
+        assert_eq!(second.results.len(), 2);
+        assert!(!second.has_more);
+        assert!(validate_directory_path(&connection, root.root_id, "c:\\fixture").unwrap());
+        assert!(!validate_directory_path(&connection, root.root_id, "c:\\outside").unwrap());
     }
 
     #[test]
@@ -1583,5 +1978,21 @@ mod tests {
             directory_plan.contains("indexed_entries_parent"),
             "{directory_plan}"
         );
+        let treemap_plan = connection
+            .prepare("EXPLAIN QUERY PLAN SELECT size_bytes FROM indexed_entries WHERE root_id = 1 AND entry_state = 'present' AND entry_kind = 'file' AND relative_path >= 'folder\\' AND relative_path < 'folder\\x'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join(" ");
+        assert!(
+            treemap_plan.contains("indexed_entries_root_relative"),
+            "{treemap_plan}"
+        );
+        let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
+        assert_eq!(map.total_bytes, 12_000 * 42);
+        assert_eq!(map.file_count, 12_000);
+        assert!(map.items.len() <= 25);
     }
 }

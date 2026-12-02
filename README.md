@@ -4,9 +4,9 @@ Atlas is a local-first Windows desktop workspace for understanding and managing 
 
 ## Current milestone
 
-Milestone 2 (Filesystem Engine) is complete and verified. Atlas supports explicitly selected roots and exclusions, incremental metadata scans, directory indexing, global filename and metadata search, and per-root scan coverage. Scans are user-triggered; Atlas does not read file contents in this milestone.
+Milestone 3 (Core Interface) is implemented and verified. The Overview uses live indexed statistics, Explorer browses paged metadata, the storage map aggregates file sizes by folder and type, and global search results open in Explorer. Scans remain user-triggered; Atlas does not read file contents.
 
-Milestone 3 (Core Interface) is planned in [docs/MILESTONE_3_PLAN.md](docs/MILESTONE_3_PLAN.md). The dashboard treemap and Explorer are still empty/placeholder experiences while their live data views are built.
+Milestone 2's explicitly selected roots, incremental metadata scans, directory indexing, global filename and metadata search, and per-root scan coverage remain the foundation. See [docs/MILESTONE_3_PLAN.md](docs/MILESTONE_3_PLAN.md) and [docs/IMPLEMENTATION_NOTES.md](docs/IMPLEMENTATION_NOTES.md) for delivered behavior and verification.
 
 The app stores its SQLite database under the operating system's per-user application-data directory. Verification used disposable dummy files only; no personal folders or drives were scanned.
 
@@ -31,5 +31,7 @@ Build the frontend bundle with:
 ```powershell
 npm run build
 ```
+
+Run the small dependency-free treemap layout tests with `npm run test:ui`.
 
 The current frontend build does not require Rust. A full desktop build does.

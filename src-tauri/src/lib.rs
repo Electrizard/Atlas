@@ -127,6 +127,85 @@ fn get_search_coverage(
 }
 
 #[tauri::command]
+fn get_dashboard_snapshot(
+    database: State<'_, AppDatabase>,
+) -> Result<repository::DashboardSnapshot, String> {
+    let connection = lock_database(&database)?;
+    repository::dashboard_snapshot(&connection)
+        .map_err(|_| "Atlas could not load the indexed storage overview.".to_string())
+}
+
+fn normalized_path_key(path: &str) -> String {
+    path.replace('/', "\\").to_lowercase()
+}
+
+#[tauri::command]
+fn get_directory_page(
+    root_id: i64,
+    directory_path: String,
+    after_name: Option<String>,
+    after_entry_id: Option<i64>,
+    limit: Option<u32>,
+    extension: Option<String>,
+    database: State<'_, AppDatabase>,
+) -> Result<repository::DirectoryPage, String> {
+    let connection = lock_database(&database)?;
+    let roots = repository::list_selected_roots(&connection)
+        .map_err(|_| "Atlas could not read selected locations.".to_string())?;
+    roots
+        .iter()
+        .find(|root| root.root_id == root_id && root.is_active)
+        .ok_or_else(|| "Select an active indexed location.".to_string())?;
+    let path_key = normalized_path_key(&directory_path);
+    if !repository::validate_directory_path(&connection, root_id, &path_key)
+        .map_err(|_| "Atlas could not validate this folder.".to_string())?
+    {
+        return Err(
+            "This folder is not a present directory inside the selected indexed location."
+                .to_string(),
+        );
+    }
+    let parent_key = Some(path_key.as_str());
+    repository::directory_page(
+        &connection,
+        root_id,
+        parent_key,
+        after_name.as_deref(),
+        after_entry_id,
+        limit.unwrap_or(50),
+        extension.as_deref(),
+    )
+    .map_err(|_| "Atlas could not load this indexed folder.".to_string())
+}
+
+#[tauri::command]
+fn get_treemap_summary(
+    root_id: i64,
+    directory_path: String,
+    database: State<'_, AppDatabase>,
+) -> Result<repository::TreemapSummary, String> {
+    let connection = lock_database(&database)?;
+    let roots = repository::list_selected_roots(&connection)
+        .map_err(|_| "Atlas could not read selected locations.".to_string())?;
+    let root = roots
+        .iter()
+        .find(|root| root.root_id == root_id && root.is_active)
+        .ok_or_else(|| "Select an active indexed location.".to_string())?;
+    let path_key = normalized_path_key(&directory_path);
+    if !repository::validate_directory_path(&connection, root_id, &path_key)
+        .map_err(|_| "Atlas could not validate this folder.".to_string())?
+    {
+        return Err(
+            "This folder is not a present directory inside the selected indexed location."
+                .to_string(),
+        );
+    }
+    let relative = (path_key != root.path_key).then_some(path_key.as_str());
+    repository::treemap_summary(&connection, root_id, relative, &directory_path)
+        .map_err(|_| "Atlas could not build this storage map.".to_string())
+}
+
+#[tauri::command]
 fn search_entries(
     query: Option<String>,
     extension: Option<String>,
@@ -439,6 +518,9 @@ pub fn run() {
             start_scan,
             cancel_scan,
             get_search_coverage,
+            get_dashboard_snapshot,
+            get_directory_page,
+            get_treemap_summary,
             search_entries
         ])
         .run(tauri::generate_context!())
@@ -484,7 +566,7 @@ mod startup_tests {
             })
             .expect("the migrated roots table is readable");
 
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(integrity, "ok");
         assert_eq!(roots, 0);
     }

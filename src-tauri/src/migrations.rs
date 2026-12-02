@@ -164,6 +164,26 @@ pub fn migrate(connection: &mut Connection) -> Result<(), String> {
             .map_err(|_| "Atlas could not save the filesystem index schema.".to_string())?;
     }
 
+    if current_version < 3 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch("CREATE INDEX indexed_entries_root_relative ON indexed_entries(root_id, relative_path, entry_state, entry_kind);")
+            .map_err(|_| "Atlas could not prepare efficient storage summaries.".to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (3, unixepoch())",
+                [],
+            )
+            .map_err(|_| {
+                "Atlas could not record the storage summary schema version.".to_string()
+            })?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save the storage summary schema.".to_string())?;
+    }
+
     Ok(())
 }
 
@@ -194,7 +214,7 @@ mod tests {
                 row.get(0)
             })
             .expect("schema version is readable");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
 
         connection
             .execute(

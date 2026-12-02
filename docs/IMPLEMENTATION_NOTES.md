@@ -51,7 +51,7 @@ Filesystem and operation tests must use generated temporary directories, dummy f
 
 ## Next milestone
 
-Milestone 3 (Core Interface) is planned in [MILESTONE_3_PLAN.md](MILESTONE_3_PLAN.md). It connects the existing filesystem engine to a real dashboard, Explorer, interactive treemap, and contextual global search.
+Milestone 3 (Core Interface) is complete; its plan and delivery notes are in [MILESTONE_3_PLAN.md](MILESTONE_3_PLAN.md). Milestone 4 has not started.
 
 ## Milestone 2 execution notes
 
@@ -81,3 +81,14 @@ Milestone 3 (Core Interface) is planned in [MILESTONE_3_PLAN.md](MILESTONE_3_PLA
 Milestone 2 (Filesystem Engine) is complete and verified. It passed 17 Rust library tests, `cargo check`, the frontend production build, a Windows Tauri dev launch, migration of the existing database from schema version 1 to 2, and `PRAGMA quick_check`. Live Settings, scan progress, and global Search were checked using only the disposable 3,000-file fixture described above. No personal locations were added or scanned.
 
 The completed implementation includes root/exclusion management; incremental, cancellable metadata scanning with Windows identity capture; directory indexing; crash-safe missing-entry reconciliation; per-root content-index preference state; and global FTS5/metadata search with coverage and keyset pagination. Content extraction and file operations remain out of scope.
+
+## Milestone 3 execution notes
+
+- Added schema migration 3 with a root/relative-path index to support indexed subtree reads without a materialized aggregate cache.
+- Added bounded dashboard, directory-page, and treemap read models and exposed them through read-only Tauri commands. Dashboard totals include only present file entries; directory metadata is not double-counted.
+- The treemap groups descendant file bytes under immediate directories and groups direct files by deterministic type category. It returns the top 24 groups plus an exact `Other` remainder; all aggregation stays in SQLite. An `ANALYZE`-backed 12,000-file fixture verifies the subtree path index and bounded response.
+- Explorer uses 100-entry keyset pages, optional extension filtering, breadcrumb navigation, directory-only navigation, metadata-only file rows, and explicit partial/never-scanned states. It never accumulates the full index in frontend memory.
+- Dashboard statistics and location status are live. Global search can open a match's parent in Explorer and highlight that result. The zero-byte fixture route opens Explorer without drawing non-existent area.
+- Frontend layout tests run with Node's built-in test runner and cover weight-proportional area conservation and zero/invalid inputs; no new dependency was added.
+- Verification on 2026-12-02: `cargo test --lib` passed 20 tests (including 12,000 indexed entries), `cargo check` passed, `npm run test:ui` passed 2 tests, and `npm run build` passed. The running Windows Tauri app displayed the live dashboard, Explorer pages, and global Search; a search result opened in Explorer. The app's existing disposable `.atlas-ui-verification` root was viewed only; no scan was started and no personal folders or drives were scanned.
+- The optimized Windows Tauri executable built successfully with `npm run tauri build -- --no-bundle`. The default MSI bundling step could not download WiX because outbound network access is blocked; installer packaging was not verified.

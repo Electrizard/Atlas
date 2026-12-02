@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { isTauri, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { squarify } from "./treemap";
 import "./App.css";
 
 type Section = "Overview" | "Explorer" | "Intelligence" | "Assistant" | "Activity" | "Settings";
@@ -38,6 +39,11 @@ type SearchResult = {
 type SearchCoverage = { rootId: number; canonicalPath: string; lastScanState: string | null; lastScanAtUnix: number | null; coverageComplete: boolean };
 type SearchCursor = { name: string; sortValue: number; rootId: number; entryId: number };
 type SearchPage = { results: SearchResult[]; nextCursor: SearchCursor | null; hasMore: boolean; coverage: SearchCoverage[] };
+type DashboardSnapshot = { indexedBytes: number; fileCount: number; directoryCount: number; largestFile: SearchResult | null; roots: SelectedRoot[]; coverage: SearchCoverage[] };
+type DirectoryChild = { entryId: number; entryKind: "file" | "directory"; name: string; canonicalPath: string; relativePath: string; extension: string | null; sizeBytes: number | null; modifiedAtNs: number | null };
+type DirectoryPage = { results: DirectoryChild[]; nextName: string | null; nextEntryId: number | null; hasMore: boolean };
+type TreemapItem = { key: string; name: string; itemKind: string; category: string; sizeBytes: number; itemCount: number };
+type TreemapSummary = { rootId: number; directoryPath: string; totalBytes: number; fileCount: number; items: TreemapItem[] };
 
 const primaryNavigation: { label: Section; icon: string }[] = [
   { label: "Overview", icon: "grid" },
@@ -64,6 +70,7 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
   const paths: Record<string, ReactNode> = {
     grid: <><rect x="3.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="3.5" y="13.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="13.5" width="7" height="7" rx="1.5" /></>,
     folder: <><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M3.5 10h17" /></>,
+    file: <><path d="M7 3.5h7l4 4v13H7a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2Z" /><path d="M14 3.5v4h4M8.5 12h7M8.5 15.5h7" /></>,
     sparkles: <><path d="m12 3 1.4 5.6L19 10l-5.6 1.4L12 17l-1.4-5.6L5 10l5.6-1.4z" /><path d="m19 15 .7 2.3L22 18l-2.3.7L19 21l-.7-2.3L16 18l2.3-.7z" /></>,
     message: <><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.3-3.2A7.5 7.5 0 1 1 20 11.5Z" /><path d="M8.5 11.5h.01M12.5 11.5h.01M16.5 11.5h.01" /></>,
     clock: <><circle cx="12" cy="12" r="8.5" /><path d="M12 7v5l3.5 2" /></>,
@@ -84,6 +91,7 @@ function App() {
   const closeSearch = useCallback(() => setSearchOpen(false), []);
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [backendError, setBackendError] = useState(false);
+  const [explorerTarget, setExplorerTarget] = useState<{ rootId: number; path: string; highlight?: string } | null>(null);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -136,8 +144,8 @@ function App() {
           </div>
         </header>
 
-        {searchOpen && <SearchPanel onClose={closeSearch} />}
-        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
+        {searchOpen && <SearchPanel onClose={closeSearch} onOpenResult={(result) => { setExplorerTarget({ rootId: result.rootId, path: parentPath(result.canonicalPath), highlight: result.canonicalPath }); setSection("Explorer"); closeSearch(); }} />}
+        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} onOpenExplorer={(rootId, path) => { setExplorerTarget({ rootId, path }); setSection("Explorer"); }} /> : section === "Explorer" ? <Explorer target={explorerTarget} onTargetChange={setExplorerTarget} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
       </main>
     </div>
   );
@@ -149,7 +157,7 @@ function NavItem({ label, icon, active, onClick }: { label: Section; icon: strin
   </button>;
 }
 
-function SearchPanel({ onClose }: { onClose: () => void }) {
+function SearchPanel({ onClose, onOpenResult }: { onClose: () => void; onOpenResult: (result: SearchResult) => void }) {
   const [query, setQuery] = useState("");
   const [extension, setExtension] = useState("");
   const [kind, setKind] = useState("");
@@ -229,6 +237,7 @@ function SearchPanel({ onClose }: { onClose: () => void }) {
           <div className={`search-result-kind${result.entryKind === "directory" ? " is-folder" : ""}`}>{result.entryKind === "directory" ? "DIR" : result.extension?.slice(0, 4).toUpperCase() || "FILE"}</div>
           <div className="search-result-main"><strong>{result.name}</strong><span>{result.rootPath}{result.relativePath ? `\\${result.relativePath}` : ""}</span></div>
           <div className="search-result-meta">{result.sizeBytes === null ? "—" : formatBytes(result.sizeBytes)}{result.modifiedAtNs ? ` · ${new Date(result.modifiedAtNs / 1_000_000).toLocaleDateString()}` : ""}</div>
+          <button className="quiet-button search-open-action" onClick={() => onOpenResult(result)}>Show in Explorer</button>
         </div>)}
       </div>
       {hasMore && cursor && <button className="load-more-button" onClick={() => void runSearch(cursor, true)} disabled={searching}>{searching ? "Loading…" : "Load more results"}</button>}
@@ -244,45 +253,79 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-function Overview({ status, backendError, onOpenSettings }: { status: AppStatus | null; backendError: boolean; onOpenSettings: () => void }) {
+function parentPath(path: string) { const index = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")); return index > 2 ? path.slice(0, index) : path; }
+
+function Overview({ status, backendError, onOpenSettings, onOpenExplorer }: { status: AppStatus | null; backendError: boolean; onOpenSettings: () => void; onOpenExplorer: (rootId: number, path: string) => void }) {
+  const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [mapRootId, setMapRootId] = useState<number | null>(null);
+  const [mapPath, setMapPath] = useState("");
+  const [map, setMap] = useState<TreemapSummary | null>(null);
+
+  const load = useCallback(async () => {
+    if (!isTauri()) { setError("Indexed storage is available in the Atlas desktop app."); setLoading(false); return; }
+    try { const value = await invoke<DashboardSnapshot>("get_dashboard_snapshot"); setSnapshot(value); setError(null); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setLoading(false); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const usable = snapshot?.roots.find((root) => root.isActive);
+    if (!usable) { setMapRootId(null); setMap(null); return; }
+    const selected = snapshot?.roots.find((root) => root.rootId === mapRootId) ?? usable;
+    const normalizedPath = mapPath.toLowerCase();
+    const rootPrefix = `${selected.canonicalPath.toLowerCase().replace(/[\\/]$/, "")}\\`;
+    const directoryPath = !mapPath || (normalizedPath !== selected.canonicalPath.toLowerCase() && !normalizedPath.startsWith(rootPrefix)) ? selected.canonicalPath : mapPath;
+    if (mapRootId !== selected.rootId) setMapRootId(selected.rootId);
+    if (directoryPath !== mapPath) setMapPath(directoryPath);
+    setMap(null);
+    void invoke<TreemapSummary>("get_treemap_summary", { rootId: selected.rootId, directoryPath }).then((value) => { setMap(value); setError(null); }).catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)));
+  }, [snapshot, mapRootId, mapPath]);
+  const scanned = !!snapshot?.coverage.some((item) => item.lastScanState !== null);
+  const coverageIncomplete = !!snapshot?.coverage.some((item) => item.lastScanState === null || item.lastScanState !== "completed" || !item.coverageComplete);
+  const roots = snapshot?.roots.filter((root) => root.isActive) ?? [];
+  const chooseMapRoot = (rootId: number) => { const root = roots.find((item) => item.rootId === rootId); if (root) { setMap(null); setMapRootId(rootId); setMapPath(root.canonicalPath); } };
+  const drill = (item: TreemapItem) => {
+    const root = roots.find((value) => value.rootId === mapRootId);
+    if (!root) return;
+    const target = item.itemKind === "directory" ? `${root.canonicalPath.replace(/[\\/]$/, "")}\\${item.key.replace(/\\/g, "\\")}` : mapPath;
+    setMapPath(target);
+    if (item.itemKind !== "directory") onOpenExplorer(root.rootId, mapPath);
+  };
   return <div className="page-content">
     <div className="page-heading-row">
       <div><div className="eyebrow">STORAGE OVERVIEW <span style={{ color: "var(--subtle)", padding: "0 7px" }}>/</span> THIS PC</div><h1>Your storage, in focus.</h1><p className="page-intro">A clear view of the locations you choose to index.</p></div>
-      <div className="scan-state"><span className="scan-indicator" />{backendError ? "Database unavailable" : status ? "Ready for first scan" : "Connecting to local database"}</div>
+      <div className={`scan-state${error || backendError ? " is-error" : coverageIncomplete ? " is-partial" : ""}`}><span className="scan-indicator" />{error || backendError ? "Database unavailable" : loading || !status ? "Connecting to local database" : roots.length === 0 ? "No locations selected" : scanned ? coverageIncomplete ? "Partial index coverage" : "Index coverage complete" : "Ready for first scan"}</div>
     </div>
 
     <div className="stats-row" aria-label="Storage statistics">
-      <Stat label="Indexed storage" note="Available after your first scan" />
-      <Stat label="Files indexed" note="Only in locations you select" />
-      <Stat label="Largest item" note="No file data yet" />
+      <Stat label="Indexed storage" value={loading ? "…" : scanned ? formatBytes(snapshot?.indexedBytes ?? 0) : "—"} note={scanned ? "Present indexed files" : "Available after your first scan"} />
+      <Stat label="Files indexed" value={loading ? "…" : scanned ? (snapshot?.fileCount ?? 0).toLocaleString() : "—"} note={`${(snapshot?.directoryCount ?? 0).toLocaleString()} indexed folders`} />
+      <Stat label="Largest file" value={loading ? "…" : scanned && snapshot?.largestFile ? formatBytes(snapshot.largestFile.sizeBytes ?? 0) : scanned ? "None" : "—"} note={snapshot?.largestFile?.name ?? (scanned ? "No files indexed" : "No file data yet")} />
     </div>
 
+    {error && <div className="dashboard-error" role="alert">{error}<button className="quiet-button" onClick={() => { setLoading(true); void load(); }}>Retry</button></div>}
+
     <section className="map-section" aria-labelledby="storage-map-title">
-      <div className="section-heading"><div><h2 id="storage-map-title">Storage map</h2><p>Area will represent file size after a scan.</p></div><div className="map-note"><Icon name="drive" size={15} />No scan data</div></div>
+      <div className="section-heading"><div><h2 id="storage-map-title">Storage map</h2><p>Tile area reflects indexed file size. Select a folder tile to explore its contents.</p></div>{roots.length > 1 ? <select className="root-select" value={mapRootId ?? ""} onChange={(event) => chooseMapRoot(Number(event.target.value))} aria-label="Storage map location">{roots.map((root) => <option key={root.rootId} value={root.rootId}>{root.canonicalPath}</option>)}</select> : <div className="map-note"><Icon name="drive" size={15} />{map ? `${map.fileCount.toLocaleString()} files · ${formatBytes(map.totalBytes)}` : "Loading index"}</div>}</div>
       <div className="treemap-panel">
-        <div className="empty-treemap" aria-label="Illustrative color preview; no files are represented">
-          <div className="empty-tile tile-large" /><div className="empty-tile tile-violet" /><div className="empty-tile tile-teal" /><div className="empty-tile tile-amber" />
-          <div className="empty-tile tile-blue" /><div className="empty-tile tile-rose" /><div className="empty-tile tile-purple" /><div className="empty-tile tile-olive" /><div className="empty-tile tile-pink" /><div className="empty-tile tile-green" />
+        {!loading && map && map.totalBytes > 0 ? <TreemapView map={map} onChoose={drill} /> : <div className="empty-treemap" aria-label="No indexed file data">
           <div className="empty-map-overlay">
             <div className="map-empty-icon"><Icon name="drive" size={19} /></div>
-            <div className="map-empty-title">Your storage map starts here</div>
-            <div className="map-empty-copy">Select folders to index. Atlas will build a size-scaled map from their files, with clear category colors.</div>
-            <button className="primary-button" onClick={onOpenSettings}>Choose folders <Icon name="arrow" size={15} /></button>
+            <div className="map-empty-title">{loading ? "Loading indexed storage" : roots.length === 0 ? "Choose locations to begin" : map?.fileCount && map.totalBytes === 0 ? "All indexed files are zero bytes" : scanned ? "No file data in this location" : "Your storage map starts here"}</div>
+            <div className="map-empty-copy">{roots.length === 0 ? "Atlas only indexes folders you explicitly select." : map?.fileCount && map.totalBytes === 0 ? "These files occupy no measurable indexed space. Browse their names and metadata in Explorer." : "Run a metadata scan in Settings. Atlas will map only files recorded in your local index."}</div>
+            {!loading && roots.length === 0 && <button className="primary-button" onClick={onOpenSettings}>Choose folders <Icon name="arrow" size={15} /></button>}
+            {!loading && map && map.fileCount > 0 && map.totalBytes === 0 && <button className="primary-button" onClick={() => { const root = roots.find((value) => value.rootId === mapRootId); if (root) onOpenExplorer(root.rootId, mapPath); }}>Browse zero-byte files <Icon name="arrow" size={15} /></button>}
           </div>
-        </div>
-        <div className="map-legend" aria-label="Illustrative category color key">
-          <span><i className="legend-documents" />Documents</span><span><i className="legend-projects" />Projects</span><span><i className="legend-media" />Media</span><span><i className="legend-archives" />Archives</span><span><i className="legend-other" />Other</span>
-          <span className="legend-note">Color key preview · no files represented</span>
-        </div>
+        </div>}
+        {map && map.totalBytes > 0 && <div className="map-legend"><span>{mapPath}</span><button className="quiet-button" onClick={() => { const root = roots.find((value) => value.rootId === mapRootId); if (root) { setMapPath(root.canonicalPath); void invoke<TreemapSummary>("get_treemap_summary", { rootId: root.rootId, directoryPath: root.canonicalPath }).then(setMap); } }}>Reset map</button><button className="quiet-button" onClick={() => { const root = roots.find((value) => value.rootId === mapRootId); if (root) onOpenExplorer(root.rootId, mapPath); }}>Open in Explorer</button></div>}
       </div>
     </section>
 
     <section className="locations-section" aria-labelledby="locations-title">
-      <div className="locations-heading"><h2 id="locations-title">Indexed locations</h2><span className="location-count">0</span></div>
-      <div className="locations-empty">
-        <div className="locations-empty-copy"><div className="empty-folder-icon"><Icon name="folder" size={19} /></div><div><strong>No folders selected</strong><p>Choose specific locations to begin. Atlas never scans an entire drive without your say.</p></div></div>
-        <button className="text-action" onClick={onOpenSettings}><Icon name="plus" size={15} /> Set up locations</button>
-      </div>
+      <div className="locations-heading"><h2 id="locations-title">Indexed locations</h2><span className="location-count">{roots.length}</span></div>
+      {roots.length === 0 ? <div className="locations-empty"><div className="locations-empty-copy"><div className="empty-folder-icon"><Icon name="folder" size={19} /></div><div><strong>No folders selected</strong><p>Choose specific locations to begin. Atlas never scans an entire drive without your say.</p></div></div><button className="text-action" onClick={onOpenSettings}><Icon name="plus" size={15} /> Set up locations</button></div> : <div className="dashboard-root-list">{roots.map((root) => { const coverage = snapshot?.coverage.find((item) => item.rootId === root.rootId); return <button key={root.rootId} className="dashboard-root" onClick={() => onOpenExplorer(root.rootId, root.canonicalPath)}><Icon name="folder" size={16} /><span>{root.canonicalPath}</span><small>{coverage?.lastScanState ?? "Never scanned"}{coverage && !coverage.coverageComplete ? " · partial" : ""}</small><Icon name="chevron" size={14} /></button>; })}</div>}
     </section>
 
     <div className="privacy-note"><Icon name="shield" size={16} /><span>Private by default</span><i />Your index stays on this computer. File contents are not read by default.</div>
@@ -290,8 +333,55 @@ function Overview({ status, backendError, onOpenSettings }: { status: AppStatus 
   </div>;
 }
 
-function Stat({ label, note }: { label: string; note: string }) {
-  return <div className="stat-item"><div className="stat-label">{label}</div><div className="stat-value pending" aria-label={`${label}: not available until a scan`}>—</div><div className="stat-note">{note}</div></div>;
+function Stat({ label, value, note }: { label: string; value: string; note: string }) {
+  return <div className="stat-item"><div className="stat-label">{label}</div><div className={`stat-value${value === "—" ? " pending" : ""}`}>{value}</div><div className="stat-note">{note}</div></div>;
+}
+
+function TreemapView({ map, onChoose }: { map: TreemapSummary; onChoose: (item: TreemapItem) => void }) {
+  const colors: Record<string, string> = { Documents: "#cf815f", Images: "#cb6c78", Video: "#9b6ad0", Audio: "#4ba5b0", Archives: "#c69a4d", Code: "#568cca", "Other files": "#768b53", directory: "#497d9b", other: "#68737e" };
+  const items = map.items.filter((item) => item.sizeBytes > 0);
+  const total = items.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const rects = squarify(items.map((item) => item.sizeBytes / total), 0, 0, 1000, 360);
+  return <div className="real-treemap" role="group" aria-label="Storage treemap. Tile area is proportional to indexed bytes.">
+    {items.map((item, index) => { const rect = rects[index]; return <button key={item.key} className={`treemap-tile${item.itemKind === "directory" ? " is-directory" : ""}`} style={{ left: `${rect.x / 10}%`, top: `${rect.y / 3.6}%`, width: `${rect.w / 10}%`, height: `${rect.h / 3.6}%`, background: colors[item.category] ?? colors.other }} title={`${item.name} · ${formatBytes(item.sizeBytes)} · ${item.itemCount.toLocaleString()} files`} onClick={() => onChoose(item)}><strong>{item.name}</strong><span>{formatBytes(item.sizeBytes)} · {item.itemCount.toLocaleString()} files</span></button>; })}
+  </div>;
+}
+
+function Explorer({ target, onTargetChange }: { target: { rootId: number; path: string; highlight?: string } | null; onTargetChange: (target: { rootId: number; path: string; highlight?: string }) => void }) {
+  const [roots, setRoots] = useState<SelectedRoot[]>([]);
+  const [coverage, setCoverage] = useState<SearchCoverage[]>([]);
+  const [rootId, setRootId] = useState<number | null>(target?.rootId ?? null);
+  const [path, setPath] = useState(target?.path ?? "");
+  const [page, setPage] = useState<DirectoryPage | null>(null);
+  const [cursor, setCursor] = useState<{ name: string; id: number } | null>(null);
+  const [previous, setPrevious] = useState<{ name: string; id: number }[]>([]);
+  const [extension, setExtension] = useState("");
+  const [filter, setFilter] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { if (!isTauri()) { setError("Explorer is available in the Atlas desktop app."); setLoading(false); return; } void Promise.all([invoke<SelectedRoot[]>("get_selected_roots"), invoke<SearchCoverage[]>("get_search_coverage")]).then(([value, coverageValue]) => { const active = value.filter((root) => root.isActive); setRoots(active); setCoverage(coverageValue); if (!rootId && active.length) { setRootId(active[0].rootId); setPath(active[0].canonicalPath); } }).catch(() => setError("Atlas could not load indexed locations.")); }, []);
+  useEffect(() => { if (target) { setRootId(target.rootId); setPath(target.path); setCursor(null); setPrevious([]); setPage(null); } }, [target?.rootId, target?.path, target?.highlight]);
+  const root = roots.find((item) => item.rootId === rootId);
+  const loadPage = useCallback(async (next = cursor) => {
+    if (!root || !path) return;
+    setLoading(true); setError(null);
+    try { const result = await invoke<DirectoryPage>("get_directory_page", { rootId: root.rootId, directoryPath: path, afterName: next?.name ?? null, afterEntryId: next?.id ?? null, limit: 100, extension: filter || null }); setPage(result); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); setPage(null); }
+    finally { setLoading(false); }
+  }, [root, path, cursor, filter]);
+  useEffect(() => { if (root && path) void loadPage(null); }, [root?.rootId, path, filter]);
+  const navigate = (nextPath: string) => { setPath(nextPath); setCursor(null); setPrevious([]); onTargetChange({ rootId: rootId!, path: nextPath }); };
+  const goNext = () => { if (!page?.nextName || page.nextEntryId === null) return; const next = { name: page.nextName, id: page.nextEntryId }; setPrevious((current) => [...current, cursor ?? { name: "", id: 0 }]); setCursor(next); void loadPage(next); };
+  const goPrevious = () => { if (!previous.length) return; const stack = [...previous]; const prev = stack.pop()!; setPrevious(stack); const next = prev.id === 0 ? null : prev; setCursor(next); void loadPage(next); };
+  const relative = root && path.toLowerCase().startsWith(root.canonicalPath.toLowerCase()) ? path.slice(root.canonicalPath.length).replace(/^[\\/]+/, "") : "";
+  const crumbs = relative ? relative.split(/[\\/]/).filter(Boolean) : [];
+  return <div className="page-content explorer-page">
+    <div className="page-heading-row"><div><div className="eyebrow">YOUR FILES</div><h1>File explorer</h1><p className="page-intro">Browse the metadata Atlas has indexed in your selected locations.</p></div>{roots.length > 0 && <select className="root-select" value={rootId ?? ""} aria-label="Indexed location" onChange={(event) => { const chosen = roots.find((item) => item.rootId === Number(event.target.value)); if (chosen) { setRootId(chosen.rootId); setPath(chosen.canonicalPath); setCursor(null); setPrevious([]); onTargetChange({ rootId: chosen.rootId, path: chosen.canonicalPath }); } }}>{roots.map((item) => <option key={item.rootId} value={item.rootId}>{item.canonicalPath}</option>)}</select>}</div>
+    <div className="explorer-toolbar"><div className="explorer-breadcrumbs"><button onClick={() => root && navigate(root.canonicalPath)}>{root?.canonicalPath ?? "No selected locations"}</button>{crumbs.map((crumb, index) => { const parent = `${root!.canonicalPath.replace(/[\\/]$/, "")}\\${crumbs.slice(0, index + 1).join("\\")}`; return <span key={parent}><Icon name="chevron" size={13} /><button onClick={() => navigate(parent)}>{crumb}</button></span>; })}</div><label className="explorer-filter">Type<input value={extension} onChange={(event) => setExtension(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { setFilter(extension.trim().replace(/^\./, "")); setCursor(null); } }} placeholder="e.g. pdf" aria-label="Filter by extension" /></label><button className="quiet-button" onClick={() => { setFilter(extension.trim().replace(/^\./, "")); setCursor(null); }}>Filter</button></div>
+    {error && <div className="dashboard-error" role="alert">{error}</div>}
+    {root && coverage.some((item) => item.rootId === root.rootId && item.lastScanState !== null && (item.lastScanState !== "completed" || !item.coverageComplete)) && <div className="coverage-warning explorer-coverage">This location has partial scan coverage. Some folders or files may not appear.</div>}
+    {!root && !loading ? <div className="explorer-empty"><strong>No indexed locations yet</strong><p>Add a location and run a scan in Settings. Atlas never scans folders automatically.</p></div> : coverage.find((item) => item.rootId === rootId)?.lastScanState === null ? <div className="explorer-empty"><strong>This location has not been scanned</strong><p>Run a metadata scan in Settings to browse its indexed folders and files.</p></div> : <><div className="explorer-table-head"><span>Name</span><span>Type</span><span>Size</span><span>Modified</span></div><div className="explorer-rows" aria-live="polite">{loading ? <div className="explorer-empty">Loading indexed entries…</div> : page?.results.length ? page.results.map((item) => <div key={item.entryId} className={`explorer-row${item.entryKind === "directory" ? " is-folder" : ""}${target?.highlight === item.canonicalPath ? " is-highlighted" : ""}`} role={item.entryKind === "directory" ? "button" : undefined} tabIndex={item.entryKind === "directory" ? 0 : undefined} onClick={() => item.entryKind === "directory" && navigate(item.canonicalPath)} onKeyDown={(event) => { if (item.entryKind === "directory" && (event.key === "Enter" || event.key === " ")) navigate(item.canonicalPath); }} title={item.canonicalPath}><span><Icon name={item.entryKind === "directory" ? "folder" : "file"} size={16} />{item.name}</span><span>{item.entryKind === "directory" ? "Folder" : item.extension ? `.${item.extension}` : "File"}</span><span>{item.sizeBytes === null ? "—" : formatBytes(item.sizeBytes)}</span><span>{item.modifiedAtNs ? new Date(item.modifiedAtNs / 1_000_000).toLocaleString() : "—"}</span></div>) : <div className="explorer-empty">{filter ? "No indexed entries match this extension in the folder." : "This indexed folder is empty."}</div>}</div><div className="explorer-pagination"><button className="quiet-button" onClick={goPrevious} disabled={!previous.length || loading}>Previous page</button><span>{page?.results.length ?? 0} entries on this page · pages are limited to 100</span><button className="quiet-button" onClick={goNext} disabled={!page?.hasMore || loading}>Next page</button></div></>}
+  </div>;
 }
 
 function Settings() {
