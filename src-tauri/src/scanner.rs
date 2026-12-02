@@ -387,6 +387,47 @@ mod tests {
     }
 
     #[test]
+    fn scan_indexes_mcmeta_and_real_sizes_for_treemap_children() {
+        let fixture = TempFixture::new();
+        let root = fixture.root();
+        let assets = root.join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join("nested.bin"), b"asset data").unwrap();
+        fs::write(root.join("pack.mcmeta"), b"metadata bytes").unwrap();
+        fs::write(root.join("pack.png"), b"image bytes here").unwrap();
+
+        let (database, root_id) = database_for(&root);
+        let no_exclusions: [String; 0] = [];
+        let not_cancelled = AtomicBool::new(false);
+        let summary = scan(&database, root_id, &root, &no_exclusions, &not_cancelled);
+        assert_eq!(summary.outcome, ScanOutcome::Complete);
+
+        let connection = database.lock().unwrap();
+        let metadata_size: i64 = connection
+            .query_row(
+                "SELECT size_bytes FROM indexed_entries WHERE root_id = ?1 AND name = 'pack.mcmeta' AND entry_state = 'present'",
+                [root_id],
+                |row| row.get(0),
+            )
+            .expect(".mcmeta file is indexed with its metadata size");
+        assert_eq!(metadata_size, b"metadata bytes".len() as i64);
+
+        let map = repository::treemap_summary(&connection, root_id, None, &root.to_string_lossy())
+            .expect("treemap query returns the scanned direct children");
+        assert_eq!(
+            map.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(),
+            ["pack.png", "pack.mcmeta", "assets"]
+        );
+        let assets_tile = map.items.iter().find(|item| item.name == "assets").unwrap();
+        let png_tile = map.items.iter().find(|item| item.name == "pack.png").unwrap();
+        let metadata_tile = map.items.iter().find(|item| item.name == "pack.mcmeta").unwrap();
+        assert_eq!(assets_tile.size_bytes, b"asset data".len() as i64);
+        assert_eq!(png_tile.size_bytes, b"image bytes here".len() as i64);
+        assert_eq!(metadata_tile.size_bytes, b"metadata bytes".len() as i64);
+        assert_eq!(map.items.iter().map(|item| item.size_bytes).sum::<i64>(), map.total_bytes);
+    }
+
+    #[test]
     fn rescans_detect_new_unchanged_modified_moved_and_missing_entries() {
         let fixture = TempFixture::new();
         let root = fixture.root();

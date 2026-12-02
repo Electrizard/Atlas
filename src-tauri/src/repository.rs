@@ -1422,6 +1422,7 @@ mod tests {
         let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
         assert_eq!(map.total_bytes, 164);
         assert_eq!(map.file_count, 3);
+        assert_eq!(map.items.iter().map(|item| item.size_bytes).sum::<i64>(), map.total_bytes);
         assert_eq!(
             map.items
                 .iter()
@@ -1439,6 +1440,7 @@ mod tests {
             .find(|item| item.canonical_path.as_deref() == Some("C:\\fixture\\pack.png"))
             .unwrap();
         assert_eq!(image_tile.item_kind, "file");
+        assert_eq!(image_tile.size_bytes, 80);
         assert_eq!(image_tile.category, "Images");
         let metadata_tile = map
             .items

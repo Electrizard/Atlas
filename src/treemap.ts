@@ -1,25 +1,34 @@
 export type Rect = { x: number; y: number; w: number; h: number };
 export type TreemapTile<T> = { item: T; rect: Rect; compact: boolean };
-export type TreemapExplorerTarget = { rootId: number; path: string; highlight?: string };
+export type TreemapExplorerTarget = { rootId: number; path: string; action: "drill" | "select"; highlight?: string };
 
 export function treemapExplorerTarget(
   rootId: number,
   directoryPath: string,
-  item: { itemKind: string; canonicalPath: string | null },
+  item: { itemKind: string; name: string; canonicalPath: string | null },
 ): TreemapExplorerTarget {
+  const isDirectory = item.itemKind === "directory";
   return {
     rootId,
-    path: directoryPath,
-    ...(item.itemKind === "file" && item.canonicalPath ? { highlight: item.canonicalPath } : {}),
+    path: isDirectory ? `${directoryPath.replace(/[\\/]$/, "")}\\${item.name}` : directoryPath,
+    action: isDirectory ? "drill" : "select",
+    ...(!isDirectory && item.canonicalPath ? { highlight: item.canonicalPath } : {}),
   };
 }
 
-/** Preserve every positive-size direct entry and compact labels when its tile is short. */
+export function treemapItemSizeLabel(name: string, formattedSize: string): string {
+  return `${name}, ${formattedSize}`;
+}
+
+/** Keep all entries selectable, with a small visual floor so tiny and empty files remain discoverable. */
 export function layoutTreemapItems<T extends { sizeBytes: number }>(items: T[], width: number, height: number): TreemapTile<T>[] {
-  const visible = items.filter((item) => item.sizeBytes > 0);
-  const total = visible.reduce((sum, item) => sum + item.sizeBytes, 0);
-  const rects = squarify(visible.map((item) => item.sizeBytes / total), 0, 0, width, height);
-  return visible.flatMap((item, index) => {
+  if (!items.length || width <= 0 || height <= 0) return [];
+  const total = items.reduce((sum, item) => sum + Math.max(0, item.sizeBytes), 0);
+  const minimumShare = Math.min(0.12, 0.72 / items.length);
+  const proportionalShare = 1 - minimumShare * items.length;
+  const weights = items.map((item) => minimumShare + (total > 0 ? proportionalShare * Math.max(0, item.sizeBytes) / total : 0));
+  const rects = squarify(weights, 0, 0, width, height);
+  return items.flatMap((item, index) => {
     const rect = rects[index];
     return rect ? [{ item, rect, compact: rect.h < 58 }] : [];
   });
