@@ -4,9 +4,11 @@ Atlas is a local-first Windows desktop workspace for understanding and managing 
 
 ## Current milestone
 
-Milestone 1 establishes the desktop shell, navigation, design tokens, Tauri command boundary, local SQLite startup, and schema migration baseline. The feature sections are intentionally inactive until their implementation milestones.
+Milestone 2 (Filesystem Engine) is complete and verified. Atlas supports explicitly selected roots and exclusions, incremental metadata scans, directory indexing, global filename and metadata search, and per-root scan coverage. Scans are user-triggered; Atlas does not read file contents in this milestone.
 
-The app creates its SQLite database under the operating system's per-user application-data directory. It does not scan folders or read file contents in this milestone.
+Milestone 3 (Core Interface) is planned in [docs/MILESTONE_3_PLAN.md](docs/MILESTONE_3_PLAN.md). The dashboard treemap and Explorer are still empty/placeholder experiences while their live data views are built.
+
+The app stores its SQLite database under the operating system's per-user application-data directory. Verification used disposable dummy files only; no personal folders or drives were scanned.
 
 ## Development prerequisites
 

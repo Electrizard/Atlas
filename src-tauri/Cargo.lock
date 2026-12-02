@@ -91,6 +91,8 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

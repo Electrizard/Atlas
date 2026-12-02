@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#090a0b" />
+  <title>Atlas — Storage overview concept</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #090a0b;
+      --sidebar: #0d0e10;
+      --surface: #121416;
+      --surface-2: #17191b;
+      --line: #25282b;
+      --line-soft: #1c1f21;
+      --text: #f2f1ec;
+      --muted: #929493;
+      --quiet: #666a69;
+      --blue: #8ab7ff;
+      --mono: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+      --sans: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-width: 880px; min-height: 100%; margin: 0; background: var(--bg); }
+    body { color: var(--text); font-family: var(--sans); font-size: 13px; -webkit-font-smoothing: antialiased; }
+    button { color: inherit; font: inherit; }
+    .app { min-height: 100vh; display: grid; grid-template-columns: 224px minmax(0,1fr); }
+    aside { display:flex; flex-direction:column; min-height:100vh; padding:26px 14px 18px; background:var(--sidebar); border-right:1px solid var(--line-soft); }
+    .brand { display:flex; align-items:center; gap:11px; padding:0 12px; margin-bottom:58px; }
+    .brand-icon { width:31px; height:31px; display:grid; grid-template-columns:repeat(3,4px); gap:3px; place-content:center; border:1px solid #414345; border-radius:9px; background:linear-gradient(145deg,#222528,#151719); }
+    .brand-icon i { display:block; width:4px; border-radius:4px; background:#e8e8e2; }
+    .brand-icon i:nth-child(1){height:9px;opacity:.52}.brand-icon i:nth-child(2){height:16px}.brand-icon i:nth-child(3){height:12px;opacity:.78}
+    .brand-name { font-size:19px; font-weight:680; letter-spacing:-.075em; line-height:1; }
+    .brand-sub { margin-top:5px; color:#707473; font-size:8px; font-weight:700; letter-spacing:.16em; }
+    .nav-title { padding:0 12px; margin:0 0 10px; color:#5d6261; font-size:9px; font-weight:700; letter-spacing:.15em; }
+    nav { display:grid; gap:4px; }
+    .nav-item { position:relative; height:39px; display:flex; align-items:center; gap:12px; padding:0 12px; border:1px solid transparent; border-radius:6px; background:transparent; color:#8e9291; text-align:left; cursor:pointer; }
+    .nav-item:hover { color:#d6d8d4; background:#151719; }
+    .nav-item.active { border-color:#303335; background:#1a1c1e; color:#f0f0eb; }
+    .nav-item.active::before { content:""; position:absolute; left:14px; width:2px; height:18px; border-radius:2px; background:var(--blue); }
+    .nav-item.active { padding-left:16px; }
+    .nav-item svg { width:16px; height:16px; stroke:currentColor; fill:none; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+    .nav-spacer { flex:1; }
+    .sidebar-bottom { padding:15px 12px 0; border-top:1px solid var(--line-soft); }
+    .local { display:flex; align-items:center; gap:8px; color:#858a88; font-size:10px; }
+    .dot { width:6px; height:6px; border-radius:50%; background:#75c5a0; box-shadow:0 0 0 3px #75c5a01a; }
+    .version { margin-top:14px; color:#565b59; font-size:8px; font-weight:700; letter-spacing:.12em; }
+    main { min-width:0; }
+    .topbar { height:61px; display:flex; justify-content:space-between; align-items:center; padding:0 46px; border-bottom:1px solid var(--line-soft); background:#0a0b0cef; }
+    .crumb { color:#6c716f; font-size:11px; letter-spacing:.01em; }
+    .crumb strong { color:#d5d6d1; font-weight:560; }
+    .tools { display:flex; align-items:center; gap:18px; }
+    .search { display:flex; align-items:center; gap:9px; width:205px; height:31px; padding:0 9px; border:1px solid #25282a; border-radius:5px; color:#777c7a; font-size:10px; }
+    .search svg { width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.7; }
+    kbd { margin-left:auto; padding:2px 5px; border:1px solid #303335; border-radius:3px; color:#7e8381; font:9px var(--sans); }
+    .avatar { display:grid; place-items:center; width:28px;height:28px;border:1px solid #3c4143;border-radius:50%;background:#242729;color:#e1e2dc;font-size:10px;font-weight:650; }
+    .content { width:min(1540px,100%); margin:0 auto; padding:43px 46px 26px; }
+    .heading { display:flex; align-items:flex-end; justify-content:space-between; gap:24px; }
+    .eyebrow { color:#9a9e9b; font-size:9px; font-weight:700; letter-spacing:.18em; text-transform:uppercase; }
+    h1 { margin:8px 0 0; font-size:35px; line-height:1.08; font-weight:620; letter-spacing:-.055em; }
+    .heading p { margin:9px 0 0; color:#888d8a; font-size:12px; line-height:1.5; }
+    .scan-control { display:flex; align-items:center; gap:9px; margin-bottom:4px; color:#adb1ad; font-size:10px; white-space:nowrap; }
+    .scan-control .dot { width:6px;height:6px;background:#7ac39b;box-shadow:0 0 0 3px #7ac39b18; }
+    .scan-control button { height:32px; margin-left:9px; padding:0 12px; border:1px solid #d4e3fa; border-radius:5px; background:#b8d1f4; color:#11171e; font-size:10px; font-weight:680; cursor:pointer; }
+    .stats { display:grid; grid-template-columns:1fr 1fr 1fr; margin:30px 0 31px; border-top:1px solid var(--line); border-bottom:1px solid var(--line); }
+    .stat { position:relative; min-height:105px; display:flex; flex-direction:column; justify-content:center; padding:13px 24px 14px 0; }
+    .stat + .stat { padding-left:27px; border-left:1px solid var(--line); }
+    .stat-label { color:#858a88; font-size:10px; font-weight:550; letter-spacing:.02em; }
+    .stat-value { margin-top:8px; color:#f3f2ed; font-size:32px; line-height:1; font-weight:620; letter-spacing:-.055em; font-variant-numeric:tabular-nums; }
+    .stat-value small { margin-left:4px; color:#9b9f9c; font-size:15px; font-weight:520; letter-spacing:-.02em; }
+    .stat-note { position:absolute; right:25px; bottom:19px; color:#747977; font:9px var(--mono); }
+    .stat-note em { color:#8bcfa9; font-style:normal; }
+    .viz-head { display:flex; align-items:flex-end; justify-content:space-between; margin-bottom:13px; }
+    .viz-title { display:flex; align-items:baseline; gap:12px; }
+    h2 { margin:0; font-size:17px; font-weight:590; letter-spacing:-.035em; }
+    .viz-sub { color:#757a78; font-size:10px; }
+    .map-tools { display:flex; align-items:center; gap:8px; }
+    .filter { padding:6px 9px; border:1px solid #292c2e; border-radius:4px; color:#a2a6a2; background:#111315; font-size:9px; }
+    .filter.selected { border-color:#3a3d3f; color:#ecece6; background:#1a1c1e; }
+    .sort { margin-left:7px; color:#818684; font-size:9px; }
+    .treemap-shell { padding:6px; border:1px solid #2a2d2f; border-radius:7px; background:#111315; box-shadow:0 26px 70px #0008; }
+    .treemap { height:355px; display:grid; grid-template-columns:1.16fr .88fr .74fr .73fr; grid-template-rows:1.02fr .9fr .72fr; gap:5px; overflow:hidden; border-radius:3px; }
+    .tile { position:relative; min-width:0; overflow:hidden; display:flex; flex-direction:column; justify-content:space-between; padding:13px 14px; border:1px solid #ffffff12; border-radius:3px; isolation:isolate; cursor:pointer; transition:filter .18s ease, transform .18s ease; }
+    .tile::after { content:""; position:absolute; z-index:-1; inset:0; background:linear-gradient(145deg,#ffffff15,transparent 44%,#0003); opacity:.8; }
+    .tile:hover { z-index:2; filter:brightness(1.16); transform:scale(1.012); }
+    .tile .tile-kind { color:#fffC; font-size:9px; font-weight:650; letter-spacing:.075em; text-transform:uppercase; text-shadow:0 1px 5px #0007; }
+    .tile .tile-name { margin-top:auto; padding-top:15px; color:white; font-size:13px; font-weight:630; letter-spacing:-.025em; text-shadow:0 1px 7px #0008; }
+    .tile .tile-size { margin-top:4px; color:#fffD; font:10px var(--mono); text-shadow:0 1px 5px #0008; }
+    .tile .tile-icon { position:absolute; right:14px; top:12px; color:#ffffffa6; font-size:18px; }
+    .tile.hero { grid-column:1; grid-row:1 / span 2; padding:17px 18px; background:#a64335; }
+    .tile.hero .tile-name { max-width:220px; font-size:18px; line-height:1.12; }
+    .tile.hero::before { content:""; position:absolute; width:200px;height:200px;right:-45px;top:36px;border:1px solid #ffffff24;border-radius:50%;box-shadow:0 0 0 22px #ffffff08,0 0 0 48px #ffffff05; }
+    .tile.projects { grid-column:2;grid-row:1;background:#6249a8; }
+    .tile.photos { grid-column:3;grid-row:1;background:#176e77; }
+    .tile.archive { grid-column:4;grid-row:1;background:#966322; }
+    .tile.video { grid-column:2;grid-row:2;background:#245a9b; }
+    .tile.backups { grid-column:3;grid-row:2;background:#96604d; }
+    .tile.audio { grid-column:4;grid-row:2;background:#714379; }
+    .tile.docs { grid-column:1;grid-row:3;background:#596b29; }
+    .tile.installers { grid-column:2;grid-row:3;background:#8c3c61; }
+    .tile.code { grid-column:3 / span 2;grid-row:3;background:#285d50; }
+    .map-caption { display:flex;justify-content:space-between;align-items:center;padding:10px 7px 3px;color:#7e8381;font-size:9px; }
+    .map-caption .hint { display:flex;align-items:center;gap:7px; }
+    .map-caption .swatch { width:7px;height:7px;border-radius:2px;background:#b95845; }
+    .below { display:grid;grid-template-columns:1.35fr .65fr;gap:36px;margin-top:31px; }
+    .below-head { display:flex;justify-content:space-between;align-items:center;margin-bottom:13px; }
+    .below-head h3 { margin:0;font-size:13px;font-weight:590;letter-spacing:-.02em; }
+    .quiet-action { color:#a8c9f7;font-size:9px; }
+    .largest-list { border-top:1px solid var(--line); }
+    .file-row { display:grid;grid-template-columns:minmax(0,1fr) 95px 70px;align-items:center;gap:12px;min-height:39px;border-bottom:1px solid var(--line-soft); }
+    .file-name { display:flex;align-items:center;gap:9px;min-width:0;color:#d3d5d0;font-size:10px; }
+    .file-ico { width:19px;height:21px;display:grid;place-items:center;border:1px solid #45494a;border-radius:3px;color:#e68f78;font-size:8px;font-weight:700; }
+    .file-name span:last-child { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+    .file-path { color:#737876;font-size:9px; }
+    .file-size { color:#c2c5c0;text-align:right;font:10px var(--mono); }
+    .coverage { padding-left:22px;border-left:1px solid var(--line); }
+    .coverage-top { display:flex;justify-content:space-between;color:#999e9b;font-size:10px; }
+    .coverage-top strong { color:#f0f0ea;font:11px var(--mono); }
+    .bar { height:4px;margin:12px 0 8px;overflow:hidden;border-radius:4px;background:#25282a; }
+    .bar i { display:block;width:68%;height:100%;background:linear-gradient(90deg,#6593d2,#b4cbf0); }
+    .coverage p { margin:0;color:#727775;font-size:9px;line-height:1.55; }
+    footer { display:flex;justify-content:space-between;margin-top:30px;padding-top:12px;border-top:1px solid var(--line-soft);color:#5f6462;font-size:9px; }
+    @media(max-width:1100px){.app{grid-template-columns:190px minmax(0,1fr)}.content{padding-left:30px;padding-right:30px}.topbar{padding:0 30px}.treemap{height:310px}.tile{padding:10px}.tile.hero{padding:14px}}
+    @media(max-width:950px){.content{padding-left:22px;padding-right:22px}.heading h1{font-size:30px}.stat-value{font-size:27px}.treemap{height:270px}.below{gap:20px}.file-row{grid-template-columns:minmax(0,1fr) 66px}}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside>
+      <div class="brand"><div class="brand-icon" aria-hidden="true"><i></i><i></i><i></i></div><div><div class="brand-name">atlas</div><div class="brand-sub">STORAGE WORKSPACE</div></div></div>
+      <div class="nav-title">WORKSPACE</div>
+      <nav aria-label="Workspace">
+        <button class="nav-item active"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>Overview</button>
+        <button class="nav-item"><svg viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 10h17"/></svg>Explorer</button>
+        <button class="nav-item"><svg viewBox="0 0 24 24"><path d="m12 3 1.4 5.6L19 10l-5.6 1.4L12 17l-1.4-5.6L5 10l5.6-1.4z"/><path d="m19 15 .7 2.3L22 18l-2.3.7L19 21l-.7-2.3L16 18l2.3-.7z"/></svg>Intelligence</button>
+        <button class="nav-item"><svg viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.3-3.2A7.5 7.5 0 1 1 20 11.5Z"/></svg>Assistant</button>
+      </nav>
+      <div class="nav-spacer"></div>
+      <div class="nav-title">APPLICATION</div>
+      <nav><button class="nav-item"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg>Activity</button><button class="nav-item"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19.3 13.5 1.1.9-1.2 2.1-1.4-.5a7.7 7.7 0 0 1-1.6.9l-.3 1.5h-2.4l-.3-1.5a7.7 7.7 0 0 1-1.6-.9l-1.4.5L9 14.4l1.1-.9a6.7 6.7 0 0 1 0-1.9L9 10.7l1.2-2.1 1.4.5a7.7 7.7 0 0 1 1.6-.9l.3-1.5h2.4l.3 1.5a7.7 7.7 0 0 1 1.6.9l1.4-.5 1.2 2.1-1.1.9a6.7 6.7 0 0 1 0 1.9Z"/></svg>Settings</button></nav>
+      <div class="sidebar-bottom"><div class="local"><i class="dot"></i>Local database ready</div><div class="version">ATLAS <span>·</span> CONCEPT</div></div>
+    </aside>
+    <main>
+      <header class="topbar"><div class="crumb">Atlas <span style="padding:0 8px;color:#444">›</span> <strong>Overview</strong></div><div class="tools"><div class="search"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>Search indexed files<kbd>⌘ K</kbd></div><div class="avatar">A</div></div></header>
+      <div class="content">
+        <section class="heading"><div><div class="eyebrow">STORAGE OVERVIEW <span style="color:#555b59;padding:0 7px">/</span> THIS PC</div><h1>Your storage, in focus.</h1><p>A live view of the locations you chose to index.</p></div><div class="scan-control"><i class="dot"></i>Updated just now<button>Scan locations&nbsp; ↗</button></div></section>
+        <section class="stats" aria-label="Storage statistics">
+          <div class="stat"><div class="stat-label">Indexed storage</div><div class="stat-value">842.6<small>GB</small></div><div class="stat-note"><em>↑</em> 12.4 GB this month</div></div>
+          <div class="stat"><div class="stat-label">Files indexed</div><div class="stat-value">128,493</div><div class="stat-note">across 6 locations</div></div>
+          <div class="stat"><div class="stat-label">Largest item</div><div class="stat-value">42.8<small>GB</small></div><div class="stat-note">System.vhdx</div></div>
+        </section>
+        <section aria-labelledby="map-title">
+          <div class="viz-head"><div class="viz-title"><h2 id="map-title">Storage map</h2><span class="viz-sub">Area represents file size</span></div><div class="map-tools"><span class="filter selected">All files</span><span class="filter">By type⌄</span><span class="sort">C: drive&nbsp;⌄</span></div></div>
+          <div class="treemap-shell"><div class="treemap" role="img" aria-label="Treemap of indexed storage by folder and file type">
+            <div class="tile hero" title="System.vhdx · 42.8 GB"><span class="tile-kind">Virtual disk</span><span class="tile-icon">▱</span><div><div class="tile-name">System.vhdx</div><div class="tile-size">42.8 GB&nbsp; · &nbsp;C:\VMs</div></div></div>
+            <div class="tile projects" title="Projects · 31.2 GB"><span class="tile-kind">Projects</span><div><div class="tile-name">Work files</div><div class="tile-size">31.2 GB</div></div></div>
+            <div class="tile photos" title="Photos · 24.6 GB"><span class="tile-kind">Images</span><div><div class="tile-name">Photo library</div><div class="tile-size">24.6 GB</div></div></div>
+            <div class="tile archive" title="Archives · 18.4 GB"><span class="tile-kind">Archives</span><div><div class="tile-name">Compressed</div><div class="tile-size">18.4 GB</div></div></div>
+            <div class="tile video" title="Video · 14.1 GB"><span class="tile-kind">Video</span><div><div class="tile-name">Clips & exports</div><div class="tile-size">14.1 GB</div></div></div>
+            <div class="tile backups" title="Backups · 11.8 GB"><span class="tile-kind">Backups</span><div><div class="tile-name">Device backups</div><div class="tile-size">11.8 GB</div></div></div>
+            <div class="tile audio" title="Audio · 8.6 GB"><span class="tile-kind">Audio</span><div><div class="tile-name">Music & sound</div><div class="tile-size">8.6 GB</div></div></div>
+            <div class="tile docs" title="Documents · 6.3 GB"><span class="tile-kind">Documents</span><div><div class="tile-name">Documents</div><div class="tile-size">6.3 GB</div></div></div>
+            <div class="tile installers" title="Installers · 4.7 GB"><span class="tile-kind">Installers</span><div><div class="tile-name">Setup files</div><div class="tile-size">4.7 GB</div></div></div>
+            <div class="tile code" title="Code & data · 3.2 GB"><span class="tile-kind">Code & data</span><div><div class="tile-name">Repositories, databases, and other files</div><div class="tile-size">3.2 GB</div></div></div>
+          </div><div class="map-caption"><span class="hint"><i class="swatch"></i>Color groups file categories</span><span>128,493 items&nbsp; · &nbsp;842.6 GB indexed</span></div></div>
+        </section>
+        <section class="below"><div><div class="below-head"><h3>Largest items</h3><span class="quiet-action">View all&nbsp; →</span></div><div class="largest-list">
+          <div class="file-row"><div class="file-name"><i class="file-ico">VHD</i><span>System.vhdx</span><span class="file-path">C:\VMs</span></div><span></span><span class="file-size">42.8 GB</span></div>
+          <div class="file-row"><div class="file-name"><i class="file-ico" style="color:#b8a0ff">ZIP</i><span>archive_2024.zip</span><span class="file-path">Downloads</span></div><span></span><span class="file-size">18.4 GB</span></div>
+          <div class="file-row"><div class="file-name"><i class="file-ico" style="color:#8bbfff">MP4</i><span>product-render-final.mp4</span><span class="file-path">Projects\Media</span></div><span></span><span class="file-size">12.1 GB</span></div>
+        </div></div><div class="coverage"><div class="below-head"><h3>Index coverage</h3><span class="quiet-action">Details&nbsp; →</span></div><div class="coverage-top"><span>Selected locations scanned</span><strong>6 / 8</strong></div><div class="bar"><i></i></div><p>Two locations are paused. Results reflect only the folders you’ve selected and scanned.</p></div></section>
+        <footer><span>Local-first by design&nbsp; · &nbsp;File contents remain private</span><span>Atlas storage workspace</span></footer>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

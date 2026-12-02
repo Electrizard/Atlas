@@ -51,4 +51,33 @@ Filesystem and operation tests must use generated temporary directories, dummy f
 
 ## Next milestone
 
-Implement user-selected roots and exclusions, Windows metadata scanning, volume/file identity capture, global filename/metadata search foundations, scan progress and cancellation, and temporary-directory scanner tests. Keep the content extractor disabled by default and make its per-folder state persistent before indexing any content.
+Milestone 3 (Core Interface) is planned in [MILESTONE_3_PLAN.md](MILESTONE_3_PLAN.md). It connects the existing filesystem engine to a real dashboard, Explorer, interactive treemap, and contextual global search.
+
+## Milestone 2 execution notes
+
+- Approved additions: incremental rescans (new, modified, unchanged, moved/renamed, missing), directory entries, crash-safe stale reconciliation, and million-entry scalability using batches and bounded pagination.
+- Stage 1 (schema/repository) is implemented: migration 2 adds selected roots, exclusions, scan runs, directory/file metadata, Windows identity fields, FTS5 name/path storage, per-root content-index preference (off by default), and indexes for hierarchy, type, size, timestamps, paths, identities, and scan coverage.
+- Repository batches distinguish new, modified, unchanged, and identity-matched moved entries. A complete scan alone can mark unseen entries missing; startup closes abandoned runs as partial and preserves all prior entries.
+- Explorer child reads use stable keyset pages capped at 500 entries. Frontend search and scanning are not wired yet.
+- Stage 1 verification: `cargo test --lib` passed (6 tests) using in-memory SQLite fixtures; `cargo check` passed. No filesystem scan was run.
+- Stage 2 is implemented: native Windows folder selection, canonical path validation, overlapping-root rejection, strict descendant exclusions, root removal, and a settings UI for roots/exclusions and the independent per-root content-index preference.
+- Root removal deletes Atlas metadata only; it never modifies disk files. Adding roots does not start scanning. Content extraction remains unavailable even when its stored preference is enabled.
+- Stage 2 verification: `cargo test --lib` passed (10 tests), including generated temporary directory and dummy-file scope tests; `cargo check` and `npm run build` passed.
+- Stage 3 is implemented: explicit per-root scans run on a blocking background worker, report batched progress events, and can be cancelled. Directory and file metadata are indexed; content is never read.
+- Windows identity uses a read-attributes-only handle with `FILE_ID_INFO` (volume serial plus 128-bit file ID). If the volume/provider does not supply identity, scans fall back to path and metadata.
+- Rescans compare metadata, detect identity-matched moves/renames, and update unchanged rows without rewriting metadata/FTS columns. Only a complete traversal reconciles unseen entries as missing; exclusions are omitted by policy, while inaccessible or reparse entries make coverage partial.
+- Stage 3 verification: `cargo test --lib` passed (13 tests) using generated temporary directories and dummy files plus in-memory SQLite; includes new/modified/unchanged/moved/missing, cancellation, exclusions, and a 1,100-file batch fixture. `cargo check` and `npm run build` passed.
+- Stage 4 is implemented: a single FTS5 and metadata query spans active selected roots, returns per-root coverage, supports extension/kind/size/time filters and stable keyset pagination, and clamps result batches to 100. Name relevance orders exact filename matches, then filename prefixes, then other filename/path token matches.
+- The search UI requests one page at a time and never loads the index into React state. Search coverage calls out never-scanned and partial roots. Content search remains unavailable.
+- Stage 4 verification: `cargo test --lib` passed (15 tests) with in-memory SQLite and disposable temporary scanner fixtures; `cargo check` and `npm run build` passed. Tests include multi-root FTS, relevance ordering, partial/unscanned coverage, filters, and stable keyset pages.
+- Stage 5 UI integration is implemented: Settings shows per-root scan status and incremental counts, subscribes to progress events, supports explicit start/cancel, and Search displays coverage states. Neither adding a root nor launching Atlas starts a scan.
+- Stage 5 verification: `cargo test --lib` passed (17 tests), `cargo check` passed, and `npm run build` passed. A startup test initializes schema version 2 in a disposable temporary directory, checks SQLite integrity, confirms the roots table is empty, and cleans up through an RAII guard. A 12,000-entry in-memory synthetic index confirms SQLite uses the global extension and directory-parent indexes for bounded queries.
+- Runtime verification completed on 2026-12-01: after the previous Atlas process exited and its stale Vite child was cleared, `npm run tauri dev` launched the updated app. The existing database migrated from schema version 1 to 2; `PRAGMA quick_check` returned `ok`, and journal mode is WAL.
+- Live UI verification used only the disposable workspace fixture `.atlas-ui-verification` containing 3,000 zero-byte dummy files. Settings rendered root management, scan/cancel controls, and live progress; the completed test scan reported 3,000 files, 3,001 new entries including the directory, and 0 skipped. Global Search rendered coverage and returned `sample-report-00000.txt` from that fixture. No personal folders or drives were added or scanned.
+- The verification fixture root and its 3,001 indexed metadata rows are still present in the migrated database pending user confirmation to remove the root through Atlas's local delete confirmation. The dummy files remain intact; no personal files were changed.
+
+## Milestone 2 status
+
+Milestone 2 (Filesystem Engine) is complete and verified. It passed 17 Rust library tests, `cargo check`, the frontend production build, a Windows Tauri dev launch, migration of the existing database from schema version 1 to 2, and `PRAGMA quick_check`. Live Settings, scan progress, and global Search were checked using only the disposable 3,000-file fixture described above. No personal locations were added or scanned.
+
+The completed implementation includes root/exclusion management; incremental, cancellable metadata scanning with Windows identity capture; directory indexing; crash-safe missing-entry reconciliation; per-root content-index preference state; and global FTS5/metadata search with coverage and keyset pagination. Content extraction and file operations remain out of scope.
