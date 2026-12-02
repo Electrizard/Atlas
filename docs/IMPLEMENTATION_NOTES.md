@@ -45,7 +45,9 @@ Filesystem and operation tests must use generated temporary directories, dummy f
 - Rust opens a per-user SQLite database, enables WAL and foreign keys, and applies a versioned initial schema migration.
 - A typed status command connects the frontend to the Rust backend.
 - No folders are scanned and no file contents are read in this milestone.
-- The frontend production build passed. Native compilation is pending the MSVC C++ linker prerequisite on this development machine.
+- `cargo check` and the frontend production build pass with the Visual Studio developer environment and Windows SDK 10.0.22000.0 loaded.
+- `npm run tauri dev` compiles and launches the Atlas process. The per-user SQLite database passes `PRAGMA quick_check`, reports WAL mode, and contains migration version 1.
+- The unused opener plugin was removed from dependencies; its leftover capability permission was also removed so Tauri can generate its permission manifest.
 
 ## Next milestone
 
