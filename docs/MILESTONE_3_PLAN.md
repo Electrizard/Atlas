@@ -11,7 +11,7 @@ Turn the existing shell into a useful daily interface by connecting real indexed
 - Rust exposes a live dashboard snapshot with present file bytes/count, directory count, largest file, active roots, and per-root coverage.
 - A version 3 migration adds a `(root_id, relative_path, entry_state, entry_kind)` index for bounded subtree summaries; SQLite remains authoritative.
 - Explorer has location selection, hierarchical breadcrumbs, extension filtering, directory navigation, metadata rows, and stable 100-entry pages. File rows are read-only.
-- The treemap summarizes immediate directories and file-type groups in SQLite, returns the largest 24 plus an exact `Other` remainder, and drills into directories. Zero-byte entries remain accessible in Explorer without fabricated tile area.
+- The treemap summarizes actual immediate directories and individual direct files in SQLite, returns the largest 24 plus an exact `More entries` remainder, drills into directories, and selects file tiles in Explorer. File categories affect color only; they do not create synthetic tiles. Zero-byte entries remain accessible in Explorer without fabricated tile area.
 - Global Search retains its FTS5 path and opens a result's parent in Explorer with the match highlighted.
 - Empty, never-scanned, partial, loading, and database-error states use real coverage and index data. No scan starts automatically.
 

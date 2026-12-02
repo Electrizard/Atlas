@@ -1,4 +1,17 @@
 export type Rect = { x: number; y: number; w: number; h: number };
+export type TreemapExplorerTarget = { rootId: number; path: string; highlight?: string };
+
+export function treemapExplorerTarget(
+  rootId: number,
+  directoryPath: string,
+  item: { itemKind: string; canonicalPath: string | null },
+): TreemapExplorerTarget {
+  return {
+    rootId,
+    path: directoryPath,
+    ...(item.itemKind === "file" && item.canonicalPath ? { highlight: item.canonicalPath } : {}),
+  };
+}
 
 /** Squarified treemap rectangles for a bounded set of positive weights. */
 export function squarify(weights: number[], x: number, y: number, width: number, height: number): Rect[] {

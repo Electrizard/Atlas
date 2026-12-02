@@ -224,6 +224,7 @@ pub struct TreemapItem {
     pub name: String,
     pub item_kind: String,
     pub category: String,
+    pub canonical_path: Option<String>,
     pub size_bytes: i64,
     pub item_count: i64,
 }
@@ -647,8 +648,8 @@ pub fn dashboard_snapshot(
     })
 }
 
-/// Aggregates file bytes into immediate child directories and file-type groups. Only the
-/// largest 24 groups cross the IPC boundary; remaining bytes are preserved in an Other tile.
+/// Aggregates descendant bytes into immediate directories and keeps direct files as individual
+/// entries. Only the largest 24 entries cross IPC; the exact remaining bytes stay in a remainder.
 pub fn treemap_summary(
     connection: &rusqlite::Connection,
     root_id: i64,
@@ -677,37 +678,37 @@ pub fn treemap_summary(
     )?;
     let mut statement = connection.prepare(
         "WITH scoped AS (
-           SELECT COALESCE(size_bytes,0) AS bytes,
-             CASE WHEN instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) > 0
-               THEN 'directory' ELSE 'file' END AS item_kind,
+           SELECT COALESCE(size_bytes,0) AS bytes, relative_path, canonical_path, name AS file_name,
              CASE WHEN instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) > 0
                THEN substr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), 1,
                     instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) - 1)
-               ELSE CASE
-                 WHEN lower(COALESCE(extension,'')) IN ('jpg','jpeg','png','gif','webp','bmp','tif','tiff','heic','raw') THEN 'Images'
-                 WHEN lower(COALESCE(extension,'')) IN ('mp4','mov','mkv','avi','webm','wmv') THEN 'Video'
-                 WHEN lower(COALESCE(extension,'')) IN ('mp3','wav','flac','aac','m4a','ogg') THEN 'Audio'
-                 WHEN lower(COALESCE(extension,'')) IN ('zip','7z','rar','gz','tar','bz2') THEN 'Archives'
-                 WHEN lower(COALESCE(extension,'')) IN ('pdf','doc','docx','txt','rtf','md','xls','xlsx','ppt','pptx','csv') THEN 'Documents'
-                 WHEN lower(COALESCE(extension,'')) IN ('rs','ts','tsx','js','jsx','py','c','cpp','h','cs','go','java','html','css','json','sql') THEN 'Code'
-                 ELSE 'Other files' END END AS name,
-             relative_path
+               ELSE NULL END AS child_directory,
+             CASE
+               WHEN lower(COALESCE(extension,'')) IN ('jpg','jpeg','png','gif','webp','bmp','tif','tiff','heic','raw') THEN 'Images'
+               WHEN lower(COALESCE(extension,'')) IN ('mp4','mov','mkv','avi','webm','wmv') THEN 'Video'
+               WHEN lower(COALESCE(extension,'')) IN ('mp3','wav','flac','aac','m4a','ogg') THEN 'Audio'
+               WHEN lower(COALESCE(extension,'')) IN ('zip','7z','rar','gz','tar','bz2') THEN 'Archives'
+               WHEN lower(COALESCE(extension,'')) IN ('pdf','doc','docx','txt','rtf','md','xls','xlsx','ppt','pptx','csv') THEN 'Documents'
+               WHEN lower(COALESCE(extension,'')) IN ('rs','ts','tsx','js','jsx','py','c','cpp','h','cs','go','java','html','css','json','sql') THEN 'Code'
+               ELSE 'Other files' END AS category
            FROM indexed_entries WHERE root_id = ?1 AND entry_state = 'present' AND entry_kind = 'file'
              AND (?2 = '' OR (relative_path >= ?2 AND relative_path < ?3))
-         ), grouped AS (
-           SELECT item_kind, name, SUM(bytes) AS size_bytes, COUNT(*) AS item_count,
-             CASE WHEN item_kind = 'directory' THEN ?2 || name ELSE 'file:' || name END AS item_key
-           FROM scoped GROUP BY item_kind, name
+         ), entries AS (
+           SELECT 'directory' AS item_kind, child_directory AS name, ?2 || child_directory AS item_key,
+             NULL AS canonical_path, 'directory' AS category, SUM(bytes) AS size_bytes, COUNT(*) AS item_count
+           FROM scoped WHERE child_directory IS NOT NULL GROUP BY child_directory
+           UNION ALL
+           SELECT 'file', file_name, relative_path, canonical_path, category, bytes, 1
+           FROM scoped WHERE child_directory IS NULL
          ), ranked AS (
-           SELECT *, ROW_NUMBER() OVER (ORDER BY size_bytes DESC, item_kind, name COLLATE NOCASE) AS rank
-           FROM grouped
+           SELECT *, ROW_NUMBER() OVER (ORDER BY size_bytes DESC, item_kind, name COLLATE NOCASE, item_key) AS rank
+           FROM entries
          ), chosen AS (SELECT * FROM ranked WHERE rank <= 24), remainder AS (
            SELECT SUM(size_bytes) AS size_bytes, SUM(item_count) AS item_count FROM ranked WHERE rank > 24
          )
-         SELECT item_key, name, item_kind, CASE WHEN item_kind = 'directory' THEN 'directory' ELSE name END,
-                size_bytes, item_count FROM chosen
-         UNION ALL SELECT 'other', 'Other', 'other', 'other', size_bytes, item_count FROM remainder WHERE COALESCE(size_bytes,0) > 0
-         ORDER BY 5 DESC, 1",
+         SELECT item_key, name, item_kind, category, canonical_path, size_bytes, item_count FROM chosen
+         UNION ALL SELECT 'other', 'More entries', 'other', 'other', NULL, size_bytes, item_count FROM remainder WHERE COALESCE(size_bytes,0) > 0
+         ORDER BY 6 DESC, 1",
     )?;
     let rows = statement.query_map(
         params![root_id, prefix, format!("{}\u{10ffff}", prefix)],
@@ -717,8 +718,9 @@ pub fn treemap_summary(
                 name: row.get(1)?,
                 item_kind: row.get(2)?,
                 category: row.get(3)?,
-                size_bytes: row.get(4)?,
-                item_count: row.get(5)?,
+                canonical_path: row.get(4)?,
+                size_bytes: row.get(5)?,
+                item_count: row.get(6)?,
             })
         },
     )?;
@@ -1363,6 +1365,81 @@ mod tests {
                 .sum::<i64>(),
             docs_map.total_bytes
         );
+    }
+
+    #[test]
+    fn treemap_shows_actual_directories_and_files_without_synthetic_type_tiles() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let mut assets = entry(
+            "C:\\fixture\\assets",
+            "assets",
+            "assets",
+            EntryKind::Directory,
+            None,
+        );
+        assets.size_bytes = None;
+        let mut image = entry(
+            "C:\\fixture\\assets\\pack.png",
+            "assets\\pack.png",
+            "pack.png",
+            EntryKind::File,
+            None,
+        );
+        image.size_bytes = Some(64);
+        let mut metadata = entry(
+            "C:\\fixture\\pack.mcmeta",
+            "pack.mcmeta",
+            "pack.mcmeta",
+            EntryKind::File,
+            None,
+        );
+        metadata.size_bytes = Some(20);
+        let mut direct_image = entry(
+            "C:\\fixture\\pack.png",
+            "pack.png",
+            "pack.png",
+            EntryKind::File,
+            None,
+        );
+        direct_image.size_bytes = Some(80);
+        upsert_entries(
+            &mut connection,
+            scan,
+            &[assets, image, metadata, direct_image],
+        )
+        .unwrap();
+        finish_scan(
+            &mut connection,
+            scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+
+        let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
+        assert_eq!(map.total_bytes, 164);
+        assert_eq!(map.file_count, 3);
+        assert_eq!(
+            map.items
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
+            ["pack.png", "assets", "pack.mcmeta"]
+        );
+        assert!(!map.items.iter().any(|item| item.name == "Images"));
+        let assets_tile = map.items.iter().find(|item| item.name == "assets").unwrap();
+        assert_eq!(assets_tile.item_kind, "directory");
+        assert_eq!(assets_tile.size_bytes, 64);
+        let image_tile = map
+            .items
+            .iter()
+            .find(|item| item.canonical_path.as_deref() == Some("C:\\fixture\\pack.png"))
+            .unwrap();
+        assert_eq!(image_tile.item_kind, "file");
+        assert_eq!(image_tile.category, "Images");
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { isTauri, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { squarify } from "./treemap";
+import { squarify, treemapExplorerTarget } from "./treemap";
 import "./App.css";
 
 type Section = "Overview" | "Explorer" | "Intelligence" | "Assistant" | "Activity" | "Settings";
@@ -42,7 +42,7 @@ type SearchPage = { results: SearchResult[]; nextCursor: SearchCursor | null; ha
 type DashboardSnapshot = { indexedBytes: number; fileCount: number; directoryCount: number; largestFile: SearchResult | null; roots: SelectedRoot[]; coverage: SearchCoverage[] };
 type DirectoryChild = { entryId: number; entryKind: "file" | "directory"; name: string; canonicalPath: string; relativePath: string; extension: string | null; sizeBytes: number | null; modifiedAtNs: number | null };
 type DirectoryPage = { results: DirectoryChild[]; nextName: string | null; nextEntryId: number | null; hasMore: boolean };
-type TreemapItem = { key: string; name: string; itemKind: string; category: string; sizeBytes: number; itemCount: number };
+type TreemapItem = { key: string; name: string; itemKind: string; category: string; canonicalPath: string | null; sizeBytes: number; itemCount: number };
 type TreemapSummary = { rootId: number; directoryPath: string; totalBytes: number; fileCount: number; items: TreemapItem[] };
 
 const primaryNavigation: { label: Section; icon: string }[] = [
@@ -145,7 +145,7 @@ function App() {
         </header>
 
         {searchOpen && <SearchPanel onClose={closeSearch} onOpenResult={(result) => { setExplorerTarget({ rootId: result.rootId, path: parentPath(result.canonicalPath), highlight: result.canonicalPath }); setSection("Explorer"); closeSearch(); }} />}
-        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} onOpenExplorer={(rootId, path) => { setExplorerTarget({ rootId, path }); setSection("Explorer"); }} /> : section === "Explorer" ? <Explorer target={explorerTarget} onTargetChange={setExplorerTarget} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
+        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Explorer" ? <Explorer target={explorerTarget} onTargetChange={setExplorerTarget} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
       </main>
     </div>
   );
@@ -255,7 +255,7 @@ function formatBytes(bytes: number): string {
 
 function parentPath(path: string) { const index = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")); return index > 2 ? path.slice(0, index) : path; }
 
-function Overview({ status, backendError, onOpenSettings, onOpenExplorer }: { status: AppStatus | null; backendError: boolean; onOpenSettings: () => void; onOpenExplorer: (rootId: number, path: string) => void }) {
+function Overview({ status, backendError, onOpenSettings, onOpenExplorer }: { status: AppStatus | null; backendError: boolean; onOpenSettings: () => void; onOpenExplorer: (rootId: number, path: string, highlight?: string) => void }) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -291,7 +291,10 @@ function Overview({ status, backendError, onOpenSettings, onOpenExplorer }: { st
     if (!root) return;
     const target = item.itemKind === "directory" ? `${root.canonicalPath.replace(/[\\/]$/, "")}\\${item.key.replace(/\\/g, "\\")}` : mapPath;
     setMapPath(target);
-    if (item.itemKind !== "directory") onOpenExplorer(root.rootId, mapPath);
+    if (item.itemKind !== "directory") {
+      const target = treemapExplorerTarget(root.rootId, mapPath, item);
+      onOpenExplorer(target.rootId, target.path, target.highlight);
+    }
   };
   return <div className="page-content">
     <div className="page-heading-row">

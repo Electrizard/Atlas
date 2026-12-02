@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { squarify } from "./treemap.ts";
+import { squarify, treemapExplorerTarget } from "./treemap.ts";
 
 test("treemap areas conserve the canvas and follow their input weights", () => {
   const weights = [50, 30, 15, 5];
@@ -24,4 +24,15 @@ test("zero weight entries reserve no tile and invalid geometry is rejected", () 
   assert.equal(rects.length, 3);
   assert.deepEqual(squarify([1], 0, 0, 0, 100), []);
   assert.deepEqual(squarify([NaN], 0, 0, 100, 100), []);
+});
+
+test("a direct file tile opens its containing folder with that exact file selected", () => {
+  assert.deepEqual(
+    treemapExplorerTarget(7, "C:\\packs", { itemKind: "file", canonicalPath: "C:\\packs\\pack.png" }),
+    { rootId: 7, path: "C:\\packs", highlight: "C:\\packs\\pack.png" },
+  );
+  assert.deepEqual(
+    treemapExplorerTarget(7, "C:\\packs", { itemKind: "other", canonicalPath: null }),
+    { rootId: 7, path: "C:\\packs" },
+  );
 });
