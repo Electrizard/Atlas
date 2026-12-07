@@ -4,11 +4,13 @@ Atlas is a local-first Windows desktop workspace for understanding and managing 
 
 ## Current milestone
 
-Milestone 3 (Core Interface) is implemented and verified. The Overview uses live indexed statistics, Explorer browses paged metadata, the storage map aggregates file sizes by folder and type, and global search results open in Explorer. Scans remain user-triggered; Atlas does not read file contents.
+Milestone 4 (Storage Intelligence) is implemented and verified. Atlas now provides bounded large-file, recursive folder-size, older-file, and empty-folder views; user-started exact duplicate analysis; and explainable review recommendations. Duplicate analysis uses streamed hashes, retains snapshot-valid cache entries, and reports stale or interrupted results clearly. Ordinary scanning and browsing remain metadata-only.
 
 Milestone 2's explicitly selected roots, incremental metadata scans, directory indexing, global filename and metadata search, and per-root scan coverage remain the foundation. See [docs/MILESTONE_3_PLAN.md](docs/MILESTONE_3_PLAN.md) and [docs/IMPLEMENTATION_NOTES.md](docs/IMPLEMENTATION_NOTES.md) for delivered behavior and verification.
 
 The app stores its SQLite database under the operating system's per-user application-data directory. Verification used disposable dummy files only; no personal folders or drives were scanned.
+
+The completed Milestone 4 plan and implementation notes are in [docs/MILESTONE_4_PLAN.md](docs/MILESTONE_4_PLAN.md) and [docs/IMPLEMENTATION_NOTES.md](docs/IMPLEMENTATION_NOTES.md). Milestone 5 has not started.
 
 ## Development prerequisites
 

@@ -415,16 +415,30 @@ mod tests {
         let map = repository::treemap_summary(&connection, root_id, None, &root.to_string_lossy())
             .expect("treemap query returns the scanned direct children");
         assert_eq!(
-            map.items.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(),
+            map.items
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect::<Vec<_>>(),
             ["pack.png", "pack.mcmeta", "assets"]
         );
         let assets_tile = map.items.iter().find(|item| item.name == "assets").unwrap();
-        let png_tile = map.items.iter().find(|item| item.name == "pack.png").unwrap();
-        let metadata_tile = map.items.iter().find(|item| item.name == "pack.mcmeta").unwrap();
+        let png_tile = map
+            .items
+            .iter()
+            .find(|item| item.name == "pack.png")
+            .unwrap();
+        let metadata_tile = map
+            .items
+            .iter()
+            .find(|item| item.name == "pack.mcmeta")
+            .unwrap();
         assert_eq!(assets_tile.size_bytes, b"asset data".len() as i64);
         assert_eq!(png_tile.size_bytes, b"image bytes here".len() as i64);
         assert_eq!(metadata_tile.size_bytes, b"metadata bytes".len() as i64);
-        assert_eq!(map.items.iter().map(|item| item.size_bytes).sum::<i64>(), map.total_bytes);
+        assert_eq!(
+            map.items.iter().map(|item| item.size_bytes).sum::<i64>(),
+            map.total_bytes
+        );
     }
 
     #[test]
@@ -565,7 +579,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-fn windows_file_identity(path: &Path) -> (Option<String>, Option<Vec<u8>>) {
+pub(crate) fn windows_file_identity(path: &Path) -> (Option<String>, Option<Vec<u8>>) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
@@ -629,6 +643,6 @@ fn windows_file_identity(path: &Path) -> (Option<String>, Option<Vec<u8>>) {
 }
 
 #[cfg(not(windows))]
-fn windows_file_identity(_path: &Path) -> (Option<String>, Option<Vec<u8>>) {
+pub(crate) fn windows_file_identity(_path: &Path) -> (Option<String>, Option<Vec<u8>>) {
     (None, None)
 }

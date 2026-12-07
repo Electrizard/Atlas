@@ -82,6 +82,7 @@ pub struct SearchCursor {
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
     pub query: Option<String>,
+    pub root_id: Option<i64>,
     pub extension: Option<String>,
     pub kind: Option<EntryKind>,
     pub minimum_size: Option<i64>,
@@ -109,7 +110,7 @@ pub struct SearchResult {
     pub match_rank: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchCoverage {
     pub root_id: i64,
@@ -248,6 +249,55 @@ pub struct DirectoryPage {
     pub has_more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntelligenceDirectory {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub root_path: String,
+    pub canonical_path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub size_bytes: i64,
+    pub descendant_file_count: i64,
+    pub modified_at_ns: Option<i64>,
+    pub coverage_complete: bool,
+    pub last_scan_at_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntelligenceDirectoryPage {
+    pub results: Vec<IntelligenceDirectory>,
+    pub next_size_bytes: Option<i64>,
+    pub next_root_id: Option<i64>,
+    pub next_entry_id: Option<i64>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyDirectory {
+    pub entry_id: i64,
+    pub root_id: i64,
+    pub root_path: String,
+    pub canonical_path: String,
+    pub relative_path: String,
+    pub name: String,
+    pub coverage_complete: bool,
+    pub last_scan_at_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyDirectoryPage {
+    pub results: Vec<EmptyDirectory>,
+    pub next_name: Option<String>,
+    pub next_root_id: Option<i64>,
+    pub next_entry_id: Option<i64>,
+    pub has_more: bool,
+}
+
 pub fn add_selected_root(
     connection: &mut rusqlite::Connection,
     canonical_path: &str,
@@ -379,6 +429,11 @@ pub fn begin_scan(connection: &mut rusqlite::Connection, root_id: i64) -> rusqli
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     let scan_id = transaction.last_insert_rowid();
+    transaction.execute(
+        "INSERT INTO directory_usage_state(root_id,state,source_scan_id) VALUES(?1,'dirty',NULL)
+         ON CONFLICT(root_id) DO UPDATE SET state='dirty',source_scan_id=NULL,updated_at_unix=unixepoch()",
+        [root_id],
+    )?;
     transaction.commit()?;
     Ok(scan_id)
 }
@@ -446,6 +501,16 @@ pub fn finish_scan(
         (0, false)
     };
 
+    if coverage_complete {
+        rebuild_directory_usage(&transaction, root_id, Some(scan_id))?;
+    } else {
+        transaction.execute(
+            "INSERT INTO directory_usage_state(root_id,state,source_scan_id) VALUES(?1,'dirty',NULL)
+             ON CONFLICT(root_id) DO UPDATE SET state='dirty',source_scan_id=NULL,updated_at_unix=unixepoch()",
+            [root_id],
+        )?;
+    }
+
     transaction.execute(
         "UPDATE scan_runs SET state = ?1, finished_at_unix = unixepoch(),
             directories_visited = ?2, files_visited = ?3, entries_skipped = ?4,
@@ -464,6 +529,64 @@ pub fn finish_scan(
     )?;
     transaction.commit()?;
     Ok(missing)
+}
+
+fn rebuild_directory_usage(
+    transaction: &Transaction<'_>,
+    root_id: i64,
+    scan_id: Option<i64>,
+) -> rusqlite::Result<()> {
+    transaction.execute("DELETE FROM directory_usage WHERE root_id=?1", [root_id])?;
+    transaction.execute(
+        "WITH RECURSIVE ancestors(root_id,path_key,size_bytes) AS (
+           SELECT e.root_id,e.parent_path_key,COALESCE(e.size_bytes,0) FROM indexed_entries e
+           WHERE e.root_id=?1 AND e.entry_state='present' AND e.entry_kind='file' AND e.parent_path_key IS NOT NULL
+           UNION ALL
+           SELECT a.root_id,d.parent_path_key,a.size_bytes FROM ancestors a JOIN indexed_entries d
+             ON d.root_id=a.root_id AND d.path_key=a.path_key
+           WHERE d.entry_kind='directory' AND d.entry_state='present' AND d.parent_path_key IS NOT NULL
+         ), totals AS (
+           SELECT root_id,path_key,SUM(size_bytes) total_bytes,COUNT(*) file_count FROM ancestors GROUP BY root_id,path_key
+         )
+         INSERT INTO directory_usage(root_id,path_key,total_bytes,file_count)
+         SELECT d.root_id,d.path_key,COALESCE(t.total_bytes,0),COALESCE(t.file_count,0)
+         FROM indexed_entries d LEFT JOIN totals t ON t.root_id=d.root_id AND t.path_key=d.path_key
+         WHERE d.root_id=?1 AND d.entry_state='present' AND d.entry_kind='directory'",
+        params![root_id],
+    )?;
+    transaction.execute(
+            "INSERT INTO directory_usage_state(root_id,state,source_scan_id) VALUES(?1,'ready',?2)
+         ON CONFLICT(root_id) DO UPDATE SET state='ready',source_scan_id=excluded.source_scan_id,updated_at_unix=unixepoch()",
+        params![root_id, scan_id],
+    )?;
+    Ok(())
+}
+
+/// Lazily builds the cache for existing roots with no active scan. During a scan the cache stays
+/// dirty and directory queries use the exact recursive fallback against current indexed rows.
+pub fn ensure_directory_usage(connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    let roots = list_selected_roots(connection)?;
+    for root in roots.into_iter().filter(|root| root.is_active) {
+        let needs_rebuild: bool = connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM directory_usage_state WHERE root_id=?1 AND state='ready') AND NOT EXISTS(SELECT 1 FROM scan_runs WHERE root_id=?1 AND state='running')",
+            [root.root_id],
+            |row| row.get(0),
+        )?;
+        if !needs_rebuild {
+            continue;
+        }
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scan_id: Option<i64> = transaction
+            .query_row(
+                "SELECT scan_id FROM scan_runs WHERE root_id=?1 ORDER BY scan_id DESC LIMIT 1",
+                [root.root_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        rebuild_directory_usage(&transaction, root.root_id, scan_id)?;
+        transaction.commit()?;
+    }
+    Ok(())
 }
 
 /// Keyset-paginated children query; the UI can browse large roots without loading the full index.
@@ -576,6 +699,200 @@ pub fn directory_page(
         },
         results,
         has_more,
+    })
+}
+
+/// Returns cached recursive sizes where available and an exact recursive fallback for dirty roots.
+pub fn largest_directories(
+    connection: &rusqlite::Connection,
+    root_id: Option<i64>,
+    minimum_size: i64,
+    after_size: Option<i64>,
+    after_root_id: Option<i64>,
+    after_entry_id: Option<i64>,
+    limit: u32,
+) -> rusqlite::Result<IntelligenceDirectoryPage> {
+    let limit = limit.clamp(1, 100) as usize;
+    let all_ready: bool = connection.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM selected_roots r WHERE r.is_active=1 AND (?1 IS NULL OR r.root_id=?1)
+          AND NOT EXISTS(SELECT 1 FROM directory_usage_state s WHERE s.root_id=r.root_id AND s.state='ready'))",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    let cached_query = "SELECT d.entry_id,d.root_id,r.canonical_path,d.canonical_path,d.relative_path,d.name,
+           u.total_bytes,u.file_count,d.modified_at_ns,
+           COALESCE((SELECT s.coverage_complete FROM scan_runs s WHERE s.root_id=d.root_id ORDER BY s.scan_id DESC LIMIT 1),0),
+           (SELECT s.finished_at_unix FROM scan_runs s WHERE s.root_id=d.root_id ORDER BY s.scan_id DESC LIMIT 1)
+         FROM directory_usage u JOIN indexed_entries d ON d.root_id=u.root_id AND d.path_key=u.path_key
+         JOIN selected_roots r ON r.root_id=d.root_id
+         WHERE r.is_active=1 AND d.entry_state='present' AND d.entry_kind='directory'
+           AND (?1 IS NULL OR d.root_id=?1) AND u.total_bytes>=?2 AND (?3 IS NULL OR d.root_id=?3)
+           AND (?4 IS NULL OR u.total_bytes<?4 OR (u.total_bytes=?4 AND (d.root_id>?5 OR (d.root_id=?5 AND d.entry_id>?6))))
+         ORDER BY u.total_bytes DESC,d.root_id,d.entry_id LIMIT ?7";
+    let fallback_query = "WITH RECURSIVE ancestors(root_id, path_key, size_bytes) AS (
+           SELECT e.root_id, e.parent_path_key, COALESCE(e.size_bytes, 0)
+           FROM indexed_entries e JOIN selected_roots r ON r.root_id = e.root_id
+           WHERE r.is_active = 1 AND e.entry_state = 'present' AND e.entry_kind = 'file'
+             AND e.parent_path_key IS NOT NULL AND (?1 IS NULL OR e.root_id = ?1)
+               AND NOT EXISTS(SELECT 1 FROM directory_usage_state s WHERE s.root_id=e.root_id AND s.state='ready')
+           UNION ALL
+           SELECT a.root_id, d.parent_path_key, a.size_bytes
+           FROM ancestors a JOIN indexed_entries d
+             ON d.root_id = a.root_id AND d.path_key = a.path_key
+           WHERE d.entry_kind = 'directory' AND d.entry_state = 'present' AND d.parent_path_key IS NOT NULL
+         ), fallback_totals AS (
+           SELECT d.root_id,d.path_key,COALESCE(SUM(a.size_bytes),0) AS total_bytes,COUNT(a.size_bytes) AS file_count
+           FROM indexed_entries d JOIN selected_roots r ON r.root_id=d.root_id
+           LEFT JOIN ancestors a ON a.root_id=d.root_id AND a.path_key=d.path_key
+           WHERE r.is_active=1 AND d.entry_state='present' AND d.entry_kind='directory'
+             AND (?1 IS NULL OR d.root_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM directory_usage_state s WHERE s.root_id=d.root_id AND s.state='ready')
+           GROUP BY d.root_id,d.path_key
+         ), totals AS (
+           SELECT u.root_id,u.path_key,u.total_bytes,u.file_count FROM directory_usage u
+             JOIN directory_usage_state s ON s.root_id=u.root_id AND s.state='ready'
+           UNION ALL
+           SELECT f.root_id,f.path_key,f.total_bytes,f.file_count FROM fallback_totals f
+             WHERE NOT EXISTS(SELECT 1 FROM directory_usage_state s WHERE s.root_id=f.root_id AND s.state='ready')
+         ), rows AS (
+           SELECT d.entry_id, d.root_id, r.canonical_path AS root_path, d.canonical_path,
+             d.relative_path, d.name, t.total_bytes, t.file_count, d.modified_at_ns,
+             COALESCE((SELECT s.coverage_complete FROM scan_runs s WHERE s.root_id = d.root_id ORDER BY s.scan_id DESC LIMIT 1), 0) AS coverage_complete,
+             (SELECT s.finished_at_unix FROM scan_runs s WHERE s.root_id = d.root_id ORDER BY s.scan_id DESC LIMIT 1) AS last_scan_at
+           FROM totals t JOIN indexed_entries d ON d.root_id = t.root_id AND d.path_key = t.path_key
+           JOIN selected_roots r ON r.root_id = d.root_id
+           WHERE r.is_active = 1 AND d.entry_state = 'present' AND d.entry_kind = 'directory'
+             AND t.total_bytes >= ?2 AND (?3 IS NULL OR d.root_id = ?3)
+             AND (?4 IS NULL OR t.total_bytes < ?4 OR (t.total_bytes = ?4 AND (d.root_id > ?5 OR (d.root_id = ?5 AND d.entry_id > ?6))))
+         )
+         SELECT entry_id, root_id, root_path, canonical_path, relative_path, name, total_bytes, file_count,
+           modified_at_ns, coverage_complete, last_scan_at
+         FROM rows ORDER BY total_bytes DESC, root_id, entry_id LIMIT ?7";
+    let mut statement = connection.prepare(if all_ready {
+        cached_query
+    } else {
+        fallback_query
+    })?;
+    let rows = statement.query_map(
+        params![
+            root_id,
+            minimum_size.max(0),
+            root_id,
+            after_size,
+            after_root_id.unwrap_or(0),
+            after_entry_id.unwrap_or(0),
+            (limit + 1) as i64
+        ],
+        |row| {
+            Ok(IntelligenceDirectory {
+                entry_id: row.get(0)?,
+                root_id: row.get(1)?,
+                root_path: row.get(2)?,
+                canonical_path: row.get(3)?,
+                relative_path: row.get(4)?,
+                name: row.get(5)?,
+                size_bytes: row.get(6)?,
+                descendant_file_count: row.get(7)?,
+                modified_at_ns: row.get(8)?,
+                coverage_complete: row.get::<_, i64>(9)? != 0,
+                last_scan_at_unix: row.get(10)?,
+            })
+        },
+    )?;
+    let mut results = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = results.len() > limit;
+    if has_more {
+        results.truncate(limit);
+    }
+    let last = results.last();
+    Ok(IntelligenceDirectoryPage {
+        next_size_bytes: if has_more {
+            last.map(|item| item.size_bytes)
+        } else {
+            None
+        },
+        next_root_id: if has_more {
+            last.map(|item| item.root_id)
+        } else {
+            None
+        },
+        next_entry_id: if has_more {
+            last.map(|item| item.entry_id)
+        } else {
+            None
+        },
+        has_more,
+        results,
+    })
+}
+
+pub fn empty_directories(
+    connection: &rusqlite::Connection,
+    root_id: Option<i64>,
+    after_name: Option<&str>,
+    after_root_id: Option<i64>,
+    after_entry_id: Option<i64>,
+    limit: u32,
+) -> rusqlite::Result<EmptyDirectoryPage> {
+    let limit = limit.clamp(1, 100) as usize;
+    let mut statement = connection.prepare(
+        "SELECT d.entry_id, d.root_id, r.canonical_path, d.canonical_path, d.relative_path, d.name,
+          COALESCE((SELECT s.coverage_complete FROM scan_runs s WHERE s.root_id = d.root_id ORDER BY s.scan_id DESC LIMIT 1), 0),
+          (SELECT s.finished_at_unix FROM scan_runs s WHERE s.root_id = d.root_id ORDER BY s.scan_id DESC LIMIT 1)
+         FROM indexed_entries d JOIN selected_roots r ON r.root_id = d.root_id
+         WHERE r.is_active = 1 AND d.entry_state = 'present' AND d.entry_kind = 'directory'
+           AND (?1 IS NULL OR d.root_id = ?1)
+           AND (?2 IS NULL OR d.name COLLATE NOCASE > ?2 OR (d.name COLLATE NOCASE = ?2 AND (d.root_id > ?3 OR (d.root_id = ?3 AND d.entry_id > ?4))))
+           AND EXISTS (SELECT 1 FROM scan_runs s WHERE s.root_id = d.root_id AND s.state = 'completed' AND s.coverage_complete = 1
+             AND s.scan_id = (SELECT MAX(latest.scan_id) FROM scan_runs latest WHERE latest.root_id = d.root_id))
+           AND NOT EXISTS (SELECT 1 FROM indexed_entries child WHERE child.root_id = d.root_id AND child.parent_path_key = d.path_key AND child.entry_state = 'present')
+         ORDER BY d.name COLLATE NOCASE, d.root_id, d.entry_id LIMIT ?5",
+    )?;
+    let rows = statement.query_map(
+        params![
+            root_id,
+            after_name,
+            after_root_id.unwrap_or(0),
+            after_entry_id.unwrap_or(0),
+            (limit + 1) as i64
+        ],
+        |row| {
+            Ok(EmptyDirectory {
+                entry_id: row.get(0)?,
+                root_id: row.get(1)?,
+                root_path: row.get(2)?,
+                canonical_path: row.get(3)?,
+                relative_path: row.get(4)?,
+                name: row.get(5)?,
+                coverage_complete: row.get::<_, i64>(6)? != 0,
+                last_scan_at_unix: row.get(7)?,
+            })
+        },
+    )?;
+    let mut results = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = results.len() > limit;
+    if has_more {
+        results.truncate(limit);
+    }
+    let last = results.last();
+    Ok(EmptyDirectoryPage {
+        next_name: if has_more {
+            last.map(|item| item.name.clone())
+        } else {
+            None
+        },
+        next_root_id: if has_more {
+            last.map(|item| item.root_id)
+        } else {
+            None
+        },
+        next_entry_id: if has_more {
+            last.map(|item| item.entry_id)
+        } else {
+            None
+        },
+        has_more,
+        results,
     })
 }
 
@@ -825,6 +1142,10 @@ pub fn search_entries(
             conditions.push("0 = 1".to_string());
         }
     }
+    if let Some(root_id) = request.root_id {
+        parameters.push(Value::Integer(root_id));
+        conditions.push(format!("e.root_id = ?{}", parameters.len()));
+    }
     if let Some(extension) = request
         .extension
         .as_deref()
@@ -1011,7 +1332,14 @@ pub fn search_entries(
         results,
         next_cursor,
         has_more,
-        coverage: get_search_coverage(connection)?,
+        coverage: get_search_coverage(connection)?
+            .into_iter()
+            .filter(|item| {
+                request
+                    .root_id
+                    .is_none_or(|root_id| item.root_id == root_id)
+            })
+            .collect(),
     })
 }
 
@@ -1228,13 +1556,17 @@ mod tests {
     use super::{
         EntryKind, EntryMetadata, ScanOutcome, ScanProgress, SearchRequest, SearchSort,
         UpsertCounts, add_exclusion, add_selected_root, begin_scan, dashboard_snapshot,
-        directory_page, finish_scan, list_directory_page, list_exclusions, remove_exclusion,
-        remove_selected_root, search_entries, set_content_index_enabled, treemap_summary,
-        upsert_entries, validate_directory_path,
+        directory_page, empty_directories, finish_scan, largest_directories, list_directory_page,
+        list_exclusions, rebuild_directory_usage, remove_exclusion, remove_selected_root,
+        search_entries, set_content_index_enabled, treemap_summary, upsert_entries,
+        validate_directory_path,
     };
 
     fn test_db() -> Connection {
         let mut connection = Connection::open_in_memory().expect("in-memory database opens");
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .expect("foreign keys are enabled");
         migrate(&mut connection).expect("schema migrates");
         connection
     }
@@ -1422,7 +1754,10 @@ mod tests {
         let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
         assert_eq!(map.total_bytes, 164);
         assert_eq!(map.file_count, 3);
-        assert_eq!(map.items.iter().map(|item| item.size_bytes).sum::<i64>(), map.total_bytes);
+        assert_eq!(
+            map.items.iter().map(|item| item.size_bytes).sum::<i64>(),
+            map.total_bytes
+        );
         assert_eq!(
             map.items
                 .iter()
@@ -1449,6 +1784,242 @@ mod tests {
             .unwrap();
         assert_eq!(metadata_tile.item_kind, "file");
         assert_eq!(metadata_tile.size_bytes, 20);
+    }
+
+    #[test]
+    fn intelligence_directory_totals_are_recursive_and_empty_folders_require_no_children() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let mut rows = Vec::new();
+        let mut alpha = entry(
+            "C:\\fixture\\alpha",
+            "alpha",
+            "alpha",
+            EntryKind::Directory,
+            None,
+        );
+        alpha.size_bytes = None;
+        let mut deep = entry(
+            "C:\\fixture\\alpha\\deep",
+            "alpha\\deep",
+            "deep",
+            EntryKind::Directory,
+            None,
+        );
+        deep.size_bytes = None;
+        let mut empty = entry(
+            "C:\\fixture\\empty",
+            "empty",
+            "empty",
+            EntryKind::Directory,
+            None,
+        );
+        empty.size_bytes = None;
+        let mut first = entry(
+            "C:\\fixture\\alpha\\first.bin",
+            "alpha\\first.bin",
+            "first.bin",
+            EntryKind::File,
+            None,
+        );
+        first.size_bytes = Some(200);
+        let mut nested = entry(
+            "C:\\fixture\\alpha\\deep\\nested.bin",
+            "alpha\\deep\\nested.bin",
+            "nested.bin",
+            EntryKind::File,
+            None,
+        );
+        nested.size_bytes = Some(100);
+        let mut direct = entry(
+            "C:\\fixture\\direct.bin",
+            "direct.bin",
+            "direct.bin",
+            EntryKind::File,
+            None,
+        );
+        direct.size_bytes = Some(50);
+        rows.extend([alpha, deep, empty, first, nested, direct]);
+        upsert_entries(&mut connection, scan, &rows).unwrap();
+        finish_scan(
+            &mut connection,
+            scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+
+        let largest =
+            largest_directories(&connection, Some(root.root_id), 0, None, None, None, 1).unwrap();
+        assert_eq!(largest.results.len(), 1);
+        assert_eq!(largest.results[0].name, "alpha");
+        assert_eq!(largest.results[0].size_bytes, 300);
+        assert_eq!(largest.results[0].descendant_file_count, 2);
+        assert!(largest.has_more);
+        let next = largest_directories(
+            &connection,
+            Some(root.root_id),
+            0,
+            largest.next_size_bytes,
+            largest.next_root_id,
+            largest.next_entry_id,
+            10,
+        )
+        .unwrap();
+        assert!(
+            next.results
+                .iter()
+                .any(|item| item.name == "deep" && item.size_bytes == 100)
+        );
+
+        let empty_page =
+            empty_directories(&connection, Some(root.root_id), None, None, None, 10).unwrap();
+        assert_eq!(empty_page.results.len(), 1);
+        assert_eq!(empty_page.results[0].name, "empty");
+        assert!(empty_page.results[0].coverage_complete);
+
+        let partial_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        finish_scan(
+            &mut connection,
+            partial_scan,
+            ScanOutcome::Partial,
+            ScanProgress::default(),
+            Some("fixture permission skip"),
+        )
+        .unwrap();
+        let partial_empty =
+            empty_directories(&connection, Some(root.root_id), None, None, None, 10).unwrap();
+        assert!(
+            partial_empty.results.is_empty(),
+            "partial coverage cannot certify empty folders"
+        );
+    }
+
+    #[test]
+    fn cached_directory_totals_track_moves_modifications_and_missing_reconciliation() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let first_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let a = entry("C:\\fixture\\a", "a", "a", EntryKind::Directory, None);
+        let b = entry("C:\\fixture\\b", "b", "b", EntryKind::Directory, None);
+        let mut original = entry(
+            "C:\\fixture\\a\\item.bin",
+            "a\\item.bin",
+            "item.bin",
+            EntryKind::File,
+            Some(1),
+        );
+        original.size_bytes = Some(80);
+        upsert_entries(
+            &mut connection,
+            first_scan,
+            &[a.clone(), b.clone(), original],
+        )
+        .unwrap();
+        finish_scan(
+            &mut connection,
+            first_scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+        let initial =
+            largest_directories(&connection, Some(root.root_id), 0, None, None, None, 10).unwrap();
+        assert_eq!(
+            initial
+                .results
+                .iter()
+                .find(|item| item.name == "a")
+                .unwrap()
+                .size_bytes,
+            80
+        );
+
+        let moved_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let mut moved = entry(
+            "C:\\fixture\\b\\item.bin",
+            "b\\item.bin",
+            "item.bin",
+            EntryKind::File,
+            Some(1),
+        );
+        moved.size_bytes = Some(120);
+        upsert_entries(&mut connection, moved_scan, &[a.clone(), b.clone(), moved]).unwrap();
+        let during =
+            largest_directories(&connection, Some(root.root_id), 0, None, None, None, 10).unwrap();
+        assert_eq!(
+            during
+                .results
+                .iter()
+                .find(|item| item.name == "a")
+                .unwrap()
+                .size_bytes,
+            0
+        );
+        assert_eq!(
+            during
+                .results
+                .iter()
+                .find(|item| item.name == "b")
+                .unwrap()
+                .size_bytes,
+            120
+        );
+        finish_scan(
+            &mut connection,
+            moved_scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+
+        let partial_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        upsert_entries(&mut connection, partial_scan, &[a.clone(), b.clone()]).unwrap();
+        let partial =
+            largest_directories(&connection, Some(root.root_id), 0, None, None, None, 10).unwrap();
+        assert_eq!(
+            partial
+                .results
+                .iter()
+                .find(|item| item.name == "b")
+                .unwrap()
+                .size_bytes,
+            120
+        );
+        finish_scan(
+            &mut connection,
+            partial_scan,
+            ScanOutcome::Partial,
+            ScanProgress::default(),
+            Some("fixture skip"),
+        )
+        .unwrap();
+
+        let final_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        upsert_entries(&mut connection, final_scan, &[a, b]).unwrap();
+        finish_scan(
+            &mut connection,
+            final_scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+        let reconciled =
+            largest_directories(&connection, Some(root.root_id), 0, None, None, None, 10).unwrap();
+        assert_eq!(
+            reconciled
+                .results
+                .iter()
+                .find(|item| item.name == "b")
+                .unwrap()
+                .size_bytes,
+            0
+        );
     }
 
     #[test]
@@ -1849,6 +2420,7 @@ mod tests {
             &connection,
             &SearchRequest {
                 query: Some("report".to_string()),
+                root_id: None,
                 extension: None,
                 kind: None,
                 minimum_size: None,
@@ -1876,10 +2448,36 @@ mod tests {
         assert_eq!(page.coverage[2].root_id, third.root_id);
         assert_eq!(page.coverage[2].last_scan_state, None);
 
+        let scoped = search_entries(
+            &connection,
+            &SearchRequest {
+                query: None,
+                root_id: Some(first.root_id),
+                extension: None,
+                kind: Some(EntryKind::File),
+                minimum_size: None,
+                maximum_size: None,
+                modified_after_ns: None,
+                modified_before_ns: None,
+                sort: SearchSort::Largest,
+                cursor: None,
+                limit: 20,
+            },
+        )
+        .unwrap();
+        assert!(
+            scoped
+                .results
+                .iter()
+                .all(|result| result.root_id == first.root_id)
+        );
+        assert_eq!(scoped.coverage.len(), 1);
+
         let next_page = search_entries(
             &connection,
             &SearchRequest {
                 query: Some("report".to_string()),
+                root_id: None,
                 extension: None,
                 kind: None,
                 minimum_size: None,
@@ -1956,6 +2554,7 @@ mod tests {
             &connection,
             &SearchRequest {
                 query: None,
+                root_id: None,
                 extension: Some(".pdf".to_string()),
                 kind: Some(EntryKind::File),
                 minimum_size: Some(1),
@@ -1974,6 +2573,7 @@ mod tests {
             &connection,
             &SearchRequest {
                 query: None,
+                root_id: None,
                 extension: Some("pdf".to_string()),
                 kind: Some(EntryKind::File),
                 minimum_size: Some(1),
@@ -1989,10 +2589,31 @@ mod tests {
         assert_eq!(second.results[0].name, "small.pdf");
         assert!(!second.has_more);
 
+        let older = search_entries(
+            &connection,
+            &SearchRequest {
+                query: None,
+                root_id: Some(root.root_id),
+                extension: None,
+                kind: Some(EntryKind::File),
+                minimum_size: Some(1),
+                maximum_size: None,
+                modified_after_ns: None,
+                modified_before_ns: Some(100),
+                sort: SearchSort::RecentlyModified,
+                cursor: None,
+                limit: 20,
+            },
+        )
+        .unwrap();
+        assert_eq!(older.results.len(), 1);
+        assert_eq!(older.results[0].name, "small.pdf");
+
         let punctuation = search_entries(
             &connection,
             &SearchRequest {
                 query: Some("!!!".to_string()),
+                root_id: None,
                 extension: None,
                 kind: None,
                 minimum_size: None,
@@ -2080,5 +2701,89 @@ mod tests {
         assert_eq!(map.total_bytes, 12_000 * 42);
         assert_eq!(map.file_count, 12_000);
         assert!(map.items.len() <= 25);
+    }
+
+    #[test]
+    #[ignore = "explicit scale benchmark; inserts a disposable synthetic SQLite index up to five million rows"]
+    fn benchmark_directory_totals_at_plan_scales() {
+        use std::time::Instant;
+
+        let mut connection = test_db();
+        connection
+            .execute_batch("DROP TRIGGER indexed_entries_ai; DROP TRIGGER indexed_entries_ad; DROP TRIGGER indexed_entries_au;")
+            .unwrap();
+        let root = add_selected_root(
+            &mut connection,
+            "C:\\atlas-benchmark",
+            "c:\\atlas-benchmark",
+        )
+        .unwrap();
+        let scan = begin_scan(&mut connection, root.root_id).unwrap();
+        connection.execute(
+            "INSERT INTO indexed_entries(root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,size_bytes,last_seen_scan_id) VALUES(?1,'directory','C:\\atlas-benchmark','c:\\atlas-benchmark','',NULL,'atlas-benchmark',NULL,?2)",
+            rusqlite::params![root.root_id, scan],
+        ).unwrap();
+        for folder in 0..100 {
+            let name = format!("folder-{folder:03}");
+            connection.execute(
+                "INSERT INTO indexed_entries(root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,size_bytes,last_seen_scan_id) VALUES(?1,'directory',?2,?3,?4,'c:\\atlas-benchmark',?5,NULL,?6)",
+                rusqlite::params![root.root_id,format!("C:\\atlas-benchmark\\{name}"),format!("c:\\atlas-benchmark\\{name}"),name,name,scan],
+            ).unwrap();
+        }
+
+        let max_rows = std::env::var("ATLAS_DIRECTORY_BENCHMARK_MAX_ROWS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(5_000_000);
+        for target in [100_000usize, 1_000_000, 5_000_000]
+            .into_iter()
+            .filter(|target| *target <= max_rows)
+        {
+            connection
+                .execute("DELETE FROM indexed_entries WHERE entry_kind='file'", [])
+                .unwrap();
+            let transaction = connection.transaction().unwrap();
+            {
+                let mut insert = transaction.prepare_cached(
+                    "INSERT INTO indexed_entries(root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,size_bytes,last_seen_scan_id) VALUES(?1,'file',?2,?3,?4,?5,?6,'bin',42,?7)",
+                ).unwrap();
+                for index in 0..target {
+                    let parent = index % 100;
+                    let parent_name = format!("folder-{parent:03}");
+                    let name = format!("file-{index:07}.bin");
+                    let relative = format!("{parent_name}\\{name}");
+                    let path = format!("C:\\atlas-benchmark\\{relative}");
+                    insert
+                        .execute(rusqlite::params![
+                            root.root_id,
+                            path,
+                            path.to_lowercase(),
+                            relative.to_lowercase(),
+                            format!("c:\\atlas-benchmark\\{parent_name}"),
+                            name,
+                            scan
+                        ])
+                        .unwrap();
+                }
+            }
+            transaction.commit().unwrap();
+            let transaction = connection.transaction().unwrap();
+            rebuild_directory_usage(&transaction, root.root_id, Some(scan)).unwrap();
+            transaction.commit().unwrap();
+            let mut durations = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let page =
+                    largest_directories(&connection, Some(root.root_id), 0, None, None, None, 50)
+                        .unwrap();
+                assert_eq!(page.results.len(), 50);
+                durations.push(start.elapsed().as_millis());
+            }
+            durations.sort_unstable();
+            eprintln!(
+                "directory totals benchmark rows={target} shallow-depth warm-p95={}ms runs={durations:?}",
+                durations[4]
+            );
+        }
     }
 }

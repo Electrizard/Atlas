@@ -104,6 +104,108 @@ CREATE TRIGGER indexed_entries_au AFTER UPDATE OF name, relative_path ON indexed
 END;
 "#;
 
+const MILESTONE_4_SCHEMA: &str = r#"
+CREATE TABLE duplicate_analysis_runs (
+    analysis_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_ids_json TEXT NOT NULL,
+    coverage_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('running', 'completed', 'cancelled', 'failed', 'incomplete')),
+    started_at_unix INTEGER NOT NULL DEFAULT (unixepoch()),
+    finished_at_unix INTEGER,
+    candidates_total INTEGER NOT NULL DEFAULT 0,
+    candidates_processed INTEGER NOT NULL DEFAULT 0,
+    groups_found INTEGER NOT NULL DEFAULT 0,
+    error_summary TEXT
+);
+CREATE INDEX duplicate_analysis_runs_started ON duplicate_analysis_runs(started_at_unix DESC, analysis_id DESC);
+CREATE UNIQUE INDEX duplicate_analysis_one_running ON duplicate_analysis_runs(state) WHERE state = 'running';
+
+CREATE TABLE duplicate_hash_cache (
+    entry_id INTEGER PRIMARY KEY REFERENCES indexed_entries(entry_id) ON DELETE CASCADE,
+    root_id INTEGER NOT NULL,
+    path_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    modified_at_ns INTEGER,
+    volume_id TEXT,
+    file_id BLOB,
+    partial_hash BLOB NOT NULL,
+    full_hash BLOB,
+    hash_version INTEGER NOT NULL,
+    hashed_at_unix INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE INDEX duplicate_hash_partial ON duplicate_hash_cache(hash_version, size_bytes, partial_hash, entry_id);
+CREATE INDEX duplicate_hash_full ON duplicate_hash_cache(hash_version, size_bytes, full_hash, entry_id);
+
+CREATE TRIGGER duplicate_hash_invalidate AFTER UPDATE OF root_id, path_key, size_bytes, modified_at_ns, volume_id, file_id, entry_state ON indexed_entries
+WHEN old.root_id != new.root_id OR old.path_key != new.path_key OR old.size_bytes IS NOT new.size_bytes
+  OR old.modified_at_ns IS NOT new.modified_at_ns OR old.volume_id IS NOT new.volume_id
+  OR old.file_id IS NOT new.file_id OR old.entry_state != new.entry_state
+BEGIN DELETE FROM duplicate_hash_cache WHERE entry_id = new.entry_id; END;
+
+CREATE TABLE duplicate_staging_groups (
+    analysis_id INTEGER NOT NULL REFERENCES duplicate_analysis_runs(analysis_id) ON DELETE CASCADE,
+    group_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    savings_bytes INTEGER NOT NULL,
+    member_count INTEGER NOT NULL,
+    PRIMARY KEY (analysis_id, group_key)
+);
+CREATE TABLE duplicate_staging_members (
+    analysis_id INTEGER NOT NULL,
+    group_key TEXT NOT NULL,
+    entry_id INTEGER NOT NULL REFERENCES indexed_entries(entry_id) ON DELETE CASCADE,
+    root_id INTEGER NOT NULL,
+    path_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    modified_at_ns INTEGER,
+    volume_id TEXT,
+    file_id BLOB,
+    PRIMARY KEY (analysis_id, group_key, entry_id),
+    FOREIGN KEY (analysis_id, group_key) REFERENCES duplicate_staging_groups(analysis_id, group_key) ON DELETE CASCADE
+);
+CREATE INDEX duplicate_staging_analysis ON duplicate_staging_members(analysis_id, group_key, entry_id);
+
+CREATE TABLE duplicate_result_groups (
+    group_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    analysis_id INTEGER NOT NULL REFERENCES duplicate_analysis_runs(analysis_id) ON DELETE CASCADE,
+    group_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    savings_bytes INTEGER NOT NULL,
+    member_count INTEGER NOT NULL,
+    UNIQUE (analysis_id, group_key)
+);
+CREATE INDEX duplicate_result_groups_page ON duplicate_result_groups(analysis_id, savings_bytes DESC, group_id);
+CREATE TABLE duplicate_result_members (
+    group_id INTEGER NOT NULL REFERENCES duplicate_result_groups(group_id) ON DELETE CASCADE,
+    entry_id INTEGER NOT NULL REFERENCES indexed_entries(entry_id) ON DELETE CASCADE,
+    root_id INTEGER NOT NULL,
+    path_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    modified_at_ns INTEGER,
+    volume_id TEXT,
+    file_id BLOB,
+    PRIMARY KEY (group_id, entry_id)
+);
+CREATE INDEX duplicate_result_members_entry ON duplicate_result_members(entry_id, group_id);
+"#;
+
+const MILESTONE_4_DIRECTORY_USAGE_SCHEMA: &str = r#"
+CREATE TABLE directory_usage_state (
+    root_id INTEGER PRIMARY KEY REFERENCES selected_roots(root_id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK(state IN ('dirty','ready')),
+    source_scan_id INTEGER REFERENCES scan_runs(scan_id) ON DELETE SET NULL,
+    updated_at_unix INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE directory_usage (
+    root_id INTEGER NOT NULL REFERENCES selected_roots(root_id) ON DELETE CASCADE,
+    path_key TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL CHECK(total_bytes >= 0),
+    file_count INTEGER NOT NULL CHECK(file_count >= 0),
+    PRIMARY KEY(root_id,path_key)
+);
+CREATE INDEX directory_usage_largest ON directory_usage(root_id,total_bytes DESC,path_key);
+"#;
+
 pub fn migrate(connection: &mut Connection) -> Result<(), String> {
     connection
         .execute_batch(
@@ -184,6 +286,48 @@ pub fn migrate(connection: &mut Connection) -> Result<(), String> {
             .map_err(|_| "Atlas could not save the storage summary schema.".to_string())?;
     }
 
+    if current_version < 4 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch(MILESTONE_4_SCHEMA)
+            .map_err(|error| format!("Atlas could not prepare storage intelligence: {error}"))?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (4, unixepoch())",
+                [],
+            )
+            .map_err(|_| {
+                "Atlas could not record the storage intelligence schema version.".to_string()
+            })?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save the storage intelligence schema.".to_string())?;
+    }
+
+    if current_version < 5 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch(MILESTONE_4_DIRECTORY_USAGE_SCHEMA)
+            .map_err(|error| {
+                format!("Atlas could not prepare the directory summary index: {error}")
+            })?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (5, unixepoch())",
+                [],
+            )
+            .map_err(|_| {
+                "Atlas could not record the directory summary index version.".to_string()
+            })?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save the directory summary index schema.".to_string())?;
+    }
+
     Ok(())
 }
 
@@ -198,11 +342,26 @@ pub fn recover_interrupted_scans(connection: &rusqlite::Connection) -> rusqlite:
     Ok(recovered as u64)
 }
 
+pub fn recover_interrupted_duplicate_analyses(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<u64> {
+    let transaction = connection.unchecked_transaction()?;
+    let recovered = transaction.execute(
+        "UPDATE duplicate_analysis_runs SET state = 'incomplete', finished_at_unix = unixepoch(),
+         error_summary = COALESCE(error_summary, 'Application stopped before analysis completed; verified hash cache entries were preserved.')
+         WHERE state = 'running'",
+        [],
+    )?;
+    transaction.execute("DELETE FROM duplicate_staging_groups WHERE analysis_id IN (SELECT analysis_id FROM duplicate_analysis_runs WHERE state = 'incomplete')", [])?;
+    transaction.commit()?;
+    Ok(recovered as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
 
-    use super::migrate;
+    use super::{migrate, recover_interrupted_duplicate_analyses};
 
     #[test]
     fn migration_creates_filesystem_schema_and_fts5() {
@@ -214,7 +373,7 @@ mod tests {
                 row.get(0)
             })
             .expect("schema version is readable");
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
 
         connection
             .execute(
@@ -231,5 +390,33 @@ mod tests {
             )
             .expect("root defaults can be read");
         assert_eq!(default_content_setting, 0);
+    }
+
+    #[test]
+    fn interrupted_duplicate_run_becomes_incomplete_and_discards_provisional_groups() {
+        let mut connection = Connection::open_in_memory().expect("in-memory database opens");
+        migrate(&mut connection).expect("schema migrations apply");
+        connection.execute("INSERT INTO duplicate_analysis_runs(root_ids_json,coverage_json,state) VALUES ('[]','[]','running')", []).unwrap();
+        let analysis_id = connection.last_insert_rowid();
+        connection.execute("INSERT INTO duplicate_staging_groups(analysis_id,group_key,size_bytes,savings_bytes,member_count) VALUES (?1,'staged',10,10,2)", [analysis_id]).unwrap();
+
+        recover_interrupted_duplicate_analyses(&connection).expect("interrupted run is recovered");
+
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM duplicate_analysis_runs WHERE analysis_id=?1",
+                [analysis_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let staging: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM duplicate_staging_groups WHERE analysis_id=?1",
+                [analysis_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "incomplete");
+        assert_eq!(staging, 0);
     }
 }

@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
+mod duplicates;
 #[cfg(windows)]
 mod folder_picker;
 mod migrations;
@@ -26,6 +27,15 @@ struct ScanTasks(Arc<Mutex<HashMap<i64, ActiveScan>>>);
 
 struct ActiveScan {
     root_id: i64,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct DuplicateTasks(Arc<Mutex<Option<ActiveDuplicateAnalysis>>>);
+
+struct ActiveDuplicateAnalysis {
+    analysis_id: i64,
+    root_ids: Vec<i64>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -54,6 +64,8 @@ fn initialize_database(app_data_dir: PathBuf) -> Result<Connection, String> {
     migrations::migrate(&mut connection)?;
     migrations::recover_interrupted_scans(&connection)
         .map_err(|_| "Atlas could not reconcile an interrupted scan record.".to_string())?;
+    migrations::recover_interrupted_duplicate_analyses(&connection)
+        .map_err(|_| "Atlas could not reconcile an interrupted duplicate analysis.".to_string())?;
 
     Ok(connection)
 }
@@ -206,8 +218,55 @@ fn get_treemap_summary(
 }
 
 #[tauri::command]
+fn get_largest_directories(
+    root_id: Option<i64>,
+    minimum_size: Option<i64>,
+    after_size_bytes: Option<i64>,
+    after_root_id: Option<i64>,
+    after_entry_id: Option<i64>,
+    limit: Option<u32>,
+    database: State<'_, AppDatabase>,
+) -> Result<repository::IntelligenceDirectoryPage, String> {
+    let mut connection = lock_database(&database)?;
+    repository::ensure_directory_usage(&mut connection)
+        .map_err(|_| "Atlas could not prepare the indexed folder-size summary.".to_string())?;
+    repository::largest_directories(
+        &connection,
+        root_id,
+        minimum_size.unwrap_or(10 * 1024 * 1024 * 1024),
+        after_size_bytes,
+        after_root_id,
+        after_entry_id,
+        limit.unwrap_or(50),
+    )
+    .map_err(|_| "Atlas could not calculate indexed folder sizes.".to_string())
+}
+
+#[tauri::command]
+fn get_empty_directories(
+    root_id: Option<i64>,
+    after_name: Option<String>,
+    after_root_id: Option<i64>,
+    after_entry_id: Option<i64>,
+    limit: Option<u32>,
+    database: State<'_, AppDatabase>,
+) -> Result<repository::EmptyDirectoryPage, String> {
+    let connection = lock_database(&database)?;
+    repository::empty_directories(
+        &connection,
+        root_id,
+        after_name.as_deref(),
+        after_root_id,
+        after_entry_id,
+        limit.unwrap_or(50),
+    )
+    .map_err(|_| "Atlas could not list indexed empty folders.".to_string())
+}
+
+#[tauri::command]
 fn search_entries(
     query: Option<String>,
+    root_id: Option<i64>,
     extension: Option<String>,
     kind: Option<repository::EntryKind>,
     minimum_size: Option<i64>,
@@ -222,6 +281,7 @@ fn search_entries(
     let connection = lock_database(&database)?;
     let request = repository::SearchRequest {
         query,
+        root_id,
         extension,
         kind,
         minimum_size,
@@ -369,6 +429,84 @@ fn cancel_scan(root_id: i64, tasks: State<'_, ScanTasks>) -> Result<bool, String
 }
 
 #[tauri::command]
+fn start_duplicate_analysis(
+    app: tauri::AppHandle,
+    database: State<'_, AppDatabase>,
+    tasks: State<'_, DuplicateTasks>,
+) -> Result<i64, String> {
+    let mut task_slot = tasks.0.lock().map_err(|_| {
+        "Atlas's duplicate-analysis manager is temporarily unavailable.".to_string()
+    })?;
+    if task_slot.is_some() {
+        return Err("Duplicate analysis is already running.".to_string());
+    }
+    let start = {
+        let mut connection = lock_database(&database)?;
+        duplicates::begin_analysis(&mut connection)
+            .map_err(|_| "Atlas could not start duplicate analysis.".to_string())?
+    };
+    let analysis_id = start.analysis_id;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let database = database.0.as_ref().map_err(Clone::clone)?.clone();
+    let task_registry = tasks.0.clone();
+    *task_slot = Some(ActiveDuplicateAnalysis {
+        analysis_id,
+        root_ids: start.root_ids.clone(),
+        cancelled: cancelled.clone(),
+    });
+    drop(task_slot);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = duplicates::run_analysis(database.as_ref(), start, &cancelled, |status| {
+            let _ = app.emit("atlas://duplicate-progress", status);
+        });
+        if let Ok(mut registry) = task_registry.lock() {
+            if registry
+                .as_ref()
+                .is_some_and(|task| task.analysis_id == analysis_id)
+            {
+                *registry = None;
+            }
+        }
+    });
+    Ok(analysis_id)
+}
+
+#[tauri::command]
+fn cancel_duplicate_analysis(tasks: State<'_, DuplicateTasks>) -> Result<bool, String> {
+    let registry = tasks.0.lock().map_err(|_| {
+        "Atlas's duplicate-analysis manager is temporarily unavailable.".to_string()
+    })?;
+    if let Some(task) = registry.as_ref() {
+        task.cancelled.store(true, Ordering::Release);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn get_duplicate_analysis_status(
+    database: State<'_, AppDatabase>,
+) -> Result<Option<duplicates::AnalysisStatus>, String> {
+    duplicates::latest_status(database.0.as_ref().map_err(Clone::clone)?)
+        .map_err(|_| "Atlas could not read duplicate-analysis status.".to_string())
+}
+
+#[tauri::command]
+fn get_duplicate_groups(
+    after_group_id: Option<i64>,
+    limit: Option<u32>,
+    database: State<'_, AppDatabase>,
+) -> Result<duplicates::DuplicateGroupPage, String> {
+    duplicates::duplicate_groups_page(
+        database.0.as_ref().map_err(Clone::clone)?,
+        after_group_id,
+        limit.unwrap_or(25),
+    )
+    .map_err(|_| "Atlas could not load verified duplicate groups.".to_string())
+}
+
+#[tauri::command]
 fn select_folder() -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
@@ -416,6 +554,7 @@ fn remove_selected_root(
     root_id: i64,
     database: State<'_, AppDatabase>,
     tasks: State<'_, ScanTasks>,
+    duplicate_tasks: State<'_, DuplicateTasks>,
 ) -> Result<bool, String> {
     if tasks
         .0
@@ -428,6 +567,15 @@ fn remove_selected_root(
             "Wait for this folder's scan to finish or cancel it before removing the location."
                 .to_string(),
         );
+    }
+    if duplicate_tasks
+        .0
+        .lock()
+        .map_err(|_| "Atlas's duplicate-analysis manager is temporarily unavailable.".to_string())?
+        .as_ref()
+        .is_some_and(|task| task.root_ids.contains(&root_id))
+    {
+        return Err("Wait for duplicate analysis to finish or cancel it before removing a selected location.".to_string());
     }
     let mut connection = lock_database(&database)?;
     repository::remove_selected_root(&mut connection, root_id)
@@ -502,6 +650,7 @@ pub fn run() {
                 database.map(|connection| Arc::new(Mutex::new(connection))),
             ));
             app.manage(ScanTasks::default());
+            app.manage(DuplicateTasks::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -517,10 +666,16 @@ pub fn run() {
             get_root_scan_status,
             start_scan,
             cancel_scan,
+            start_duplicate_analysis,
+            cancel_duplicate_analysis,
+            get_duplicate_analysis_status,
+            get_duplicate_groups,
             get_search_coverage,
             get_dashboard_snapshot,
             get_directory_page,
             get_treemap_summary,
+            get_largest_directories,
+            get_empty_directories,
             search_entries
         ])
         .run(tauri::generate_context!())
@@ -566,7 +721,7 @@ mod startup_tests {
             })
             .expect("the migrated roots table is readable");
 
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
         assert_eq!(integrity, "ok");
         assert_eq!(roots, 0);
     }

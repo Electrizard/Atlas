@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { isTauri, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { layoutTreemapItems, treemapExplorerTarget, treemapItemSizeLabel } from "./treemap";
+import { olderFileCutoffNs, sizeThresholdBytes } from "./intelligence";
 import "./App.css";
 
 type Section = "Overview" | "Explorer" | "Intelligence" | "Assistant" | "Activity" | "Settings";
@@ -44,6 +45,14 @@ type DirectoryChild = { entryId: number; entryKind: "file" | "directory"; name: 
 type DirectoryPage = { results: DirectoryChild[]; nextName: string | null; nextEntryId: number | null; hasMore: boolean };
 type TreemapItem = { key: string; name: string; itemKind: string; category: string; canonicalPath: string | null; sizeBytes: number; itemCount: number };
 type TreemapSummary = { rootId: number; directoryPath: string; totalBytes: number; fileCount: number; items: TreemapItem[] };
+type IntelligenceDirectory = { entryId: number; rootId: number; rootPath: string; canonicalPath: string; relativePath: string; name: string; sizeBytes: number; descendantFileCount: number; modifiedAtNs: number | null; coverageComplete: boolean; lastScanAtUnix: number | null };
+type IntelligenceDirectoryPage = { results: IntelligenceDirectory[]; nextSizeBytes: number | null; nextRootId: number | null; nextEntryId: number | null; hasMore: boolean };
+type EmptyDirectory = { entryId: number; rootId: number; rootPath: string; canonicalPath: string; relativePath: string; name: string; coverageComplete: boolean; lastScanAtUnix: number | null };
+type EmptyDirectoryPage = { results: EmptyDirectory[]; nextName: string | null; nextRootId: number | null; nextEntryId: number | null; hasMore: boolean };
+type DuplicateMember = { entryId: number; rootId: number; rootPath: string; canonicalPath: string; name: string; sizeBytes: number; modifiedAtNs: number | null };
+type DuplicateGroup = { groupId: number; sizeBytes: number; savingsBytes: number; memberCount: number; stale: boolean; members: DuplicateMember[] };
+type DuplicateStatus = { analysisId: number; state: string; startedAtUnix: number; finishedAtUnix: number | null; candidatesTotal: number; candidatesProcessed: number; groupsFound: number; errorSummary: string | null; coverage: SearchCoverage[] };
+type DuplicateGroupPage = { analysis: DuplicateStatus | null; resultAnalysis: DuplicateStatus | null; results: DuplicateGroup[]; nextGroupId: number | null; hasMore: boolean };
 
 const primaryNavigation: { label: Section; icon: string }[] = [
   { label: "Overview", icon: "grid" },
@@ -145,7 +154,7 @@ function App() {
         </header>
 
         {searchOpen && <SearchPanel onClose={closeSearch} onOpenResult={(result) => { setExplorerTarget({ rootId: result.rootId, path: parentPath(result.canonicalPath), highlight: result.canonicalPath }); setSection("Explorer"); closeSearch(); }} />}
-        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Explorer" ? <Explorer target={explorerTarget} onTargetChange={setExplorerTarget} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
+        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Explorer" ? <Explorer target={explorerTarget} onTargetChange={setExplorerTarget} /> : section === "Intelligence" ? <Intelligence onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
       </main>
     </div>
   );
@@ -492,6 +501,190 @@ function ScanStatusLine({ status }: { status: ScanStatus | null }) {
   const coverage = status.coverageComplete ? "Complete coverage" : `${status.entriesSkipped} skipped`;
   const error = status.errorSummary ? ` · ${status.errorSummary}` : "";
   return <div className={`scan-status-line${status.state === "completed" ? " is-complete" : " is-partial"}`}>{stateLabel} · {status.filesVisited} files · {status.entriesAdded} new · {status.entriesModified} changed · {status.entriesUnchanged} unchanged · {status.entriesMoved} moved · {status.entriesMissing} missing · {coverage}{error}</div>;
+}
+
+type IntelligenceTab = "Files" | "Folders" | "Older" | "Duplicates" | "Empty" | "Recommendations";
+function Intelligence({ onOpenExplorer }: { onOpenExplorer: (rootId: number, path: string, highlight?: string) => void }) {
+  const [tab, setTab] = useState<IntelligenceTab>("Files");
+  const [roots, setRoots] = useState<SelectedRoot[]>([]);
+  const [coverage, setCoverage] = useState<SearchCoverage[]>([]);
+  const [rootId, setRootId] = useState<number | null>(null);
+  const [largeGiB, setLargeGiB] = useState(1);
+  const [folderGiB, setFolderGiB] = useState(10);
+  const [olderMonths, setOlderMonths] = useState(12);
+  const [olderMiB, setOlderMiB] = useState(100);
+  const olderCutoffRef = useRef<number | null>(null);
+  const [files, setFiles] = useState<SearchResult[]>([]);
+  const [fileCursor, setFileCursor] = useState<SearchCursor | null>(null);
+  const [fileMore, setFileMore] = useState(false);
+  const [directories, setDirectories] = useState<IntelligenceDirectory[]>([]);
+  const [directoryCursor, setDirectoryCursor] = useState<IntelligenceDirectoryPage | null>(null);
+  const [directoryMore, setDirectoryMore] = useState(false);
+  const [emptyDirectories, setEmptyDirectories] = useState<EmptyDirectory[]>([]);
+  const [emptyCursor, setEmptyCursor] = useState<EmptyDirectoryPage | null>(null);
+  const [emptyMore, setEmptyMore] = useState(false);
+  const [duplicateStatus, setDuplicateStatus] = useState<DuplicateStatus | null>(null);
+  const [duplicateResultStatus, setDuplicateResultStatus] = useState<DuplicateStatus | null>(null);
+  const [duplicateGroups, setDuplicateGroups] = useState<DuplicateGroup[]>([]);
+  const [duplicateCursor, setDuplicateCursor] = useState<number | null>(null);
+  const [duplicateMore, setDuplicateMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadFiles = async (older: boolean, cursor: SearchCursor | null = null, append = false) => {
+    setLoading(true); setError(null);
+    try {
+      const cutoff = older
+        ? cursor && append && olderCutoffRef.current !== null
+          ? olderCutoffRef.current
+          : olderFileCutoffNs(Date.now(), olderMonths)
+        : null;
+      if (older && (!cursor || !append)) olderCutoffRef.current = cutoff;
+      const page = await invoke<SearchPage>("search_entries", {
+        query: null, rootId, extension: null, kind: "file", minimumSize: older ? sizeThresholdBytes(olderMiB, "MiB", 100) : sizeThresholdBytes(largeGiB, "GiB", 1),
+        maximumSize: null, modifiedAfterNs: null,
+        modifiedBeforeNs: cutoff,
+        sort: older ? "recently_modified" : "largest", cursor, limit: 30,
+      });
+      setFiles((current) => append ? [...current, ...page.results] : page.results);
+      setFileCursor(page.nextCursor); setFileMore(page.hasMore);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setLoading(false); }
+  };
+  const loadDirectories = async (cursor: IntelligenceDirectoryPage | null = null, append = false) => {
+    setLoading(true); setError(null);
+    try {
+      const page = await invoke<IntelligenceDirectoryPage>("get_largest_directories", {
+        rootId, minimumSize: sizeThresholdBytes(folderGiB, "GiB", 10),
+        afterSizeBytes: cursor?.nextSizeBytes ?? null, afterRootId: cursor?.nextRootId ?? null,
+        afterEntryId: cursor?.nextEntryId ?? null, limit: 30,
+      });
+      setDirectories((current) => append ? [...current, ...page.results] : page.results);
+      setDirectoryCursor(page); setDirectoryMore(page.hasMore);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setLoading(false); }
+  };
+  const loadEmpty = async (cursor: EmptyDirectoryPage | null = null, append = false) => {
+    setLoading(true); setError(null);
+    try {
+      const page = await invoke<EmptyDirectoryPage>("get_empty_directories", {
+        rootId, afterName: cursor?.nextName ?? null, afterRootId: cursor?.nextRootId ?? null,
+        afterEntryId: cursor?.nextEntryId ?? null, limit: 30,
+      });
+      setEmptyDirectories((current) => append ? [...current, ...page.results] : page.results);
+      setEmptyCursor(page); setEmptyMore(page.hasMore);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setLoading(false); }
+  };
+  const loadDuplicates = async (cursor: number | null = null, append = false) => {
+    setLoading(true); setError(null);
+    try {
+      const page = await invoke<DuplicateGroupPage>("get_duplicate_groups", { afterGroupId: cursor, limit: 20 });
+      setDuplicateStatus(page.analysis); setDuplicateResultStatus(page.resultAnalysis); setDuplicateGroups((current) => append ? [...current, ...page.results] : page.results);
+      setDuplicateCursor(page.nextGroupId); setDuplicateMore(page.hasMore);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setLoading(false); }
+  };
+  const refresh = () => {
+    if (!isTauri()) { setError("Storage intelligence is available in the Atlas desktop app."); return; }
+    if (tab === "Files") void loadFiles(false);
+    else if (tab === "Older") void loadFiles(true);
+    else if (tab === "Folders") void loadDirectories();
+    else if (tab === "Empty") void loadEmpty();
+    else if (tab === "Duplicates" || tab === "Recommendations") void loadDuplicates();
+  };
+
+  useEffect(() => {
+    if (!isTauri()) { setError("Storage intelligence is available in the Atlas desktop app."); return; }
+    void Promise.all([invoke<SelectedRoot[]>("get_selected_roots"), invoke<SearchCoverage[]>("get_search_coverage"), invoke<DuplicateGroupPage>("get_duplicate_groups", { afterGroupId: null, limit: 20 })])
+      .then(([selected, coverages, dupes]) => {
+        setRoots(selected.filter((root) => root.isActive)); setDuplicateStatus(dupes.analysis); setDuplicateResultStatus(dupes.resultAnalysis); setDuplicateGroups(dupes.results); setDuplicateCursor(dupes.nextGroupId); setDuplicateMore(dupes.hasMore);
+        setCoverage(coverages);
+      }).catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)));
+    let unlisten: (() => void) | undefined;
+    void listen<DuplicateStatus>("atlas://duplicate-progress", (event) => {
+      setDuplicateStatus(event.payload);
+      if (event.payload.state !== "running") void loadDuplicates();
+    }).then((stop) => { unlisten = stop; });
+    return () => unlisten?.();
+  }, []);
+  useEffect(() => { if (!loading && isTauri()) refresh(); }, [tab, rootId]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const refreshOnFocus = () => { if (active && document.visibilityState === "visible") refresh(); };
+    document.addEventListener("visibilitychange", refreshOnFocus);
+    return () => { active = false; document.removeEventListener("visibilitychange", refreshOnFocus); };
+  }, [tab, rootId]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    void listen<ScanStatus>("atlas://scan-progress", (event) => {
+      if (event.payload.state !== "running") {
+        void invoke<SearchCoverage[]>("get_search_coverage").then(setCoverage);
+        refresh();
+      }
+    }).then((stop) => { unlisten = stop; });
+    return () => unlisten?.();
+  }, [tab, rootId, largeGiB, folderGiB, olderMonths, olderMiB]);
+
+  const tabs: IntelligenceTab[] = ["Files", "Folders", "Older", "Duplicates", "Empty", "Recommendations"];
+  const openFile = (file: SearchResult) => onOpenExplorer(file.rootId, parentPath(file.canonicalPath), file.canonicalPath);
+  const openDirectory = (root: number, path: string) => onOpenExplorer(root, path);
+  const startDuplicates = async () => {
+    setBusy(true); setError(null);
+    try { await invoke<number>("start_duplicate_analysis"); setDuplicateStatus(await invoke<DuplicateStatus | null>("get_duplicate_analysis_status") ?? null); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setBusy(false); }
+  };
+  const cancelDuplicates = async () => {
+    setBusy(true);
+    try { await invoke<boolean>("cancel_duplicate_analysis"); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setBusy(false); }
+  };
+  const cutoffDate = new Date(Date.now() - olderMonths * 30.4375 * 86400000).toLocaleDateString();
+  const currentCoverage = rootId == null ? coverage : coverage.filter((item) => item.rootId === rootId);
+  const currentScanCoverage = roots.length > 0;
+  const incompleteCoverage = currentCoverage.filter((root) => !root.lastScanState || root.lastScanState !== "completed" || !root.coverageComplete);
+  const anyStaleGroups = duplicateGroups.some((group) => group.stale);
+
+  return <div className="page-content intelligence-page">
+    <div className="eyebrow">STORAGE INTELLIGENCE</div>
+    <div className="page-heading-row"><div><h1>Understand your storage</h1><p className="page-intro">Evidence from indexed locations, with every threshold and estimate visible.</p></div><button className="quiet-button" onClick={refresh} disabled={loading}>Refresh index view</button></div>
+    <div className="intelligence-controls">
+      <label>Large files ≥ <input type="number" min="0" max="100000" step="1" value={largeGiB} onChange={(e) => setLargeGiB(Number(e.target.value))} /> GiB</label>
+      <label>Large folders ≥ <input type="number" min="0" max="100000" step="1" value={folderGiB} onChange={(e) => setFolderGiB(Number(e.target.value))} /> GiB</label>
+      <label>Older files ≥ <input type="number" min="0" step="1" value={olderMiB} onChange={(e) => setOlderMiB(Number(e.target.value))} /> MiB</label>
+      <label>Not modified for <input type="number" min="1" max="240" step="1" value={olderMonths} onChange={(e) => setOlderMonths(Number(e.target.value))} /> months</label>
+      <label>Folder scope <select value={rootId ?? "all"} onChange={(e) => setRootId(e.target.value === "all" ? null : Number(e.target.value))}><option value="all">All selected roots</option>{roots.map((root) => <option key={root.rootId} value={root.rootId}>{root.canonicalPath}</option>)}</select></label>
+    </div>
+    <nav className="intelligence-tabs" aria-label="Storage intelligence sections">{tabs.map((item) => <button key={item} className={tab === item ? "is-active" : ""} onClick={() => setTab(item)}>{item}</button>)}</nav>
+    {error && <div className="dashboard-error" role="alert">{error}</div>}
+    {!currentScanCoverage && <div className="intelligence-notice">Add and scan a location in Settings to see results. Atlas has not scanned any folders automatically.</div>}
+    {currentScanCoverage && incompleteCoverage.length > 0 && <div className="intelligence-notice is-warning">Index coverage is incomplete for {incompleteCoverage.length} {incompleteCoverage.length === 1 ? "selected location" : "selected locations"}. Results reflect indexed data and may omit items outside completed scans.</div>}
+    {loading && <div className="intelligence-state">Loading indexed results…</div>}
+    {!loading && tab === "Files" && <section className="intelligence-section"><div className="intelligence-section-head"><div><div className="eyebrow">LARGE FILES</div><h2>Files at least {largeGiB} GiB</h2></div><span>Largest first · first 30 results</span></div>{files.length === 0 ? <IntelligenceEmpty text="No indexed files meet this size threshold." /> : <div className="intelligence-list">{files.map((file) => <button className="intelligence-row" key={file.entryId} onClick={() => openFile(file)}><span className="intelligence-name"><strong>{file.name}</strong><small>{file.canonicalPath}</small></span><span>{formatBytes(file.sizeBytes ?? 0)}</span><span>{file.modifiedAtNs ? new Date(file.modifiedAtNs / 1_000_000).toLocaleDateString() : "Date unknown"}</span><span className="intelligence-link">Open in Explorer →</span></button>)}</div>}{fileMore && <button className="load-more-button" disabled={loading} onClick={() => void loadFiles(false, fileCursor, true)}>Load next 30</button>}</section>}
+    {!loading && tab === "Older" && <section className="intelligence-section"><div className="intelligence-section-head"><div><div className="eyebrow">OLDER FILES</div><h2>At least {olderMiB} MiB · not modified since {cutoffDate}</h2></div><span>Review candidates · age does not mean unnecessary</span></div>{files.length === 0 ? <IntelligenceEmpty text="No files match these size and age thresholds, or modification dates are unavailable." /> : <div className="intelligence-list">{files.map((file) => <button className="intelligence-row" key={file.entryId} onClick={() => openFile(file)}><span className="intelligence-name"><strong>{file.name}</strong><small>{file.canonicalPath}</small></span><span>{formatBytes(file.sizeBytes ?? 0)}</span><span>{file.modifiedAtNs ? new Date(file.modifiedAtNs / 1_000_000).toLocaleDateString() : "Date unknown"}</span><span className="intelligence-link">Open in Explorer →</span></button>)}</div>}{fileMore && <button className="load-more-button" disabled={loading} onClick={() => void loadFiles(true, fileCursor, true)}>Load next 30</button>}</section>}
+    {!loading && tab === "Folders" && <section className="intelligence-section"><div className="intelligence-section-head"><div><div className="eyebrow">LARGEST FOLDERS</div><h2>Recursive indexed size ≥ {folderGiB} GiB</h2></div><span>File sizes summed once from descendants</span></div>{directories.length === 0 ? <IntelligenceEmpty text="No folders meet this threshold in the selected index." /> : <div className="intelligence-list">{directories.map((directory) => <button className="intelligence-row" key={directory.entryId} onClick={() => openDirectory(directory.rootId, directory.canonicalPath)}><span className="intelligence-name"><strong>{directory.name}</strong><small>{directory.canonicalPath}</small></span><span>{formatBytes(directory.sizeBytes)}</span><span>{directory.descendantFileCount.toLocaleString()} files</span><span className="intelligence-link">{directory.coverageComplete ? "Indexed coverage" : "Partial coverage"} · Open →</span></button>)}</div>}{directoryMore && <button className="load-more-button" disabled={loading} onClick={() => void loadDirectories(directoryCursor, true)}>Load next 30</button>}</section>}
+    {!loading && tab === "Empty" && <section className="intelligence-section"><div className="intelligence-section-head"><div><div className="eyebrow">EMPTY FOLDERS</div><h2>No indexed direct children</h2></div><span>Only considered empty with complete root coverage</span></div>{emptyDirectories.length === 0 ? <IntelligenceEmpty text="No currently indexed empty folders were found." /> : <div className="intelligence-list">{emptyDirectories.map((directory) => <button className="intelligence-row" key={directory.entryId} onClick={() => openDirectory(directory.rootId, directory.canonicalPath)}><span className="intelligence-name"><strong>{directory.name}</strong><small>{directory.canonicalPath}</small></span><span>{directory.coverageComplete ? "Empty · complete scan" : "Possible empty · partial scan"}</span><span>{directory.lastScanAtUnix ? new Date(directory.lastScanAtUnix * 1000).toLocaleDateString() : "Never scanned"}</span><span className="intelligence-link">Open in Explorer →</span></button>)}</div>}{emptyMore && <button className="load-more-button" disabled={loading} onClick={() => void loadEmpty(emptyCursor, true)}>Load next 30</button>}</section>}
+    {!loading && tab === "Duplicates" && <section className="intelligence-section"><div className="intelligence-section-head"><div><div className="eyebrow">EXACT DUPLICATES</div><h2>Verified byte-identical files</h2></div><div className="intelligence-actions">{duplicateStatus?.state === "running" ? <button className="quiet-button cancel-scan" disabled={busy} onClick={() => void cancelDuplicates()}>Cancel analysis</button> : <button className="primary-button" disabled={busy || roots.length === 0} onClick={() => void startDuplicates()}>{duplicateStatus && ["cancelled", "failed", "incomplete"].includes(duplicateStatus.state) ? "Resume with cached hashes" : "Analyze selected roots"}</button>}</div></div><DuplicateStatusLine status={duplicateStatus} onRefresh={() => void loadDuplicates()} />{duplicateResultStatus && <div className="intelligence-result-time">Last completed results · verified as of {duplicateResultStatus.finishedAtUnix ? new Date(duplicateResultStatus.finishedAtUnix * 1000).toLocaleString() : new Date(duplicateResultStatus.startedAtUnix * 1000).toLocaleString()}</div>}{anyStaleGroups && <div className="intelligence-notice is-warning">Some results are stale because indexed file identity or metadata changed. Rescan the selected locations and reanalyze to verify them again.</div>}{duplicateGroups.length === 0 ? <IntelligenceEmpty text={duplicateStatus?.state === "completed" ? "The completed analysis found no exact duplicate groups." : "Start an analysis to compare candidate file contents. Ordinary scans never read file bytes."} /> : <div className="duplicate-group-list">{duplicateGroups.map((group) => <article className={`duplicate-group${group.stale ? " is-stale" : ""}`} key={group.groupId}><header><strong>{formatBytes(group.sizeBytes)} each</strong><span>{group.memberCount} files · up to {formatBytes(group.savingsBytes)} potential savings{group.stale ? " · stale" : ""}</span></header>{group.members.map((member) => <button className="duplicate-member" key={member.entryId} onClick={() => onOpenExplorer(member.rootId, parentPath(member.canonicalPath), member.canonicalPath)}><span>{member.canonicalPath}</span><b>Open →</b></button>)}{group.memberCount > group.members.length && <small>{group.memberCount - group.members.length} additional locations in this group</small>}</article>)}</div>}{duplicateMore && <button className="load-more-button" disabled={loading} onClick={() => void loadDuplicates(duplicateCursor, true)}>Load next 20 groups</button>}</section>}
+    {!loading && tab === "Recommendations" && <section className="intelligence-section"><div className="intelligence-section-head"><div><div className="eyebrow">EVIDENCE BASED</div><h2>Review opportunities</h2></div><span>Rules use current index and visible thresholds</span></div><div className="recommendation-list">
+      <article><div className="recommendation-mark">01</div><div><h3>Review large files</h3><p>Files at least {largeGiB} GiB are listed in the Large files view, ordered by indexed size. Their size alone does not indicate whether they are safe to remove.</p><button className="quiet-button" onClick={() => setTab("Files")}>Review large files →</button></div></article>
+      <article><div className="recommendation-mark">02</div><div><h3>Review older files</h3><p>Files at least {olderMiB} MiB and not modified since {cutoffDate} may deserve a review. Age and size do not show that a file is unwanted.</p><button className="quiet-button" onClick={() => setTab("Older")}>Review older files →</button></div></article>
+      <article><div className="recommendation-mark">03</div><div><h3>Inspect verified duplicates</h3><p>{duplicateStatus?.state === "completed" ? `${duplicateGroups.reduce((sum, group) => sum + group.savingsBytes, 0) ? "The current visible groups show " + formatBytes(duplicateGroups.reduce((sum, group) => sum + group.savingsBytes, 0)) + " potential savings." : "The latest completed analysis found no duplicate groups."} Results are verified as of ${duplicateStatus.finishedAtUnix ? new Date(duplicateStatus.finishedAtUnix * 1000).toLocaleString() : "the recorded analysis time"}.` : "Start a user-requested byte comparison to estimate potential savings. No files are changed."}</p><button className="quiet-button" onClick={() => setTab("Duplicates")}>Review duplicates →</button></div></article>
+      <article><div className="recommendation-mark">04</div><div><h3>Check empty folders</h3><p>Empty directory findings do not imply recoverable storage. Partial scan coverage is labeled and should be checked before relying on a result.</p><button className="quiet-button" onClick={() => setTab("Empty")}>Review folders →</button></div></article>
+    </div></section>}
+    <div className="privacy-note"><Icon name="shield" size={16} /><span>Local and explainable</span><i />Only duplicate analysis reads file bytes, after you start it.</div>
+  </div>;
+}
+
+function IntelligenceEmpty({ text }: { text: string }) { return <div className="intelligence-state">{text}</div>; }
+function DuplicateStatusLine({ status, onRefresh }: { status: DuplicateStatus | null; onRefresh: () => void }) {
+  if (!status) return <div className="intelligence-notice">No duplicate analysis has been run. Hashing starts only when requested.</div>;
+  const label = status.state === "running" ? `Analysis running · ${status.candidatesProcessed.toLocaleString()} of ${status.candidatesTotal.toLocaleString()} candidate files processed` : status.state === "completed" ? `Completed ${status.finishedAtUnix ? new Date(status.finishedAtUnix * 1000).toLocaleString() : ""} · ${status.groupsFound} verified groups` : status.state === "cancelled" ? "Cancelled · partial results discarded; validated hashes are retained" : status.state === "incomplete" ? "Incomplete · partial groups were not published" : `Failed · ${status.errorSummary ?? "partial groups were not published"}`;
+  return <div className={`intelligence-notice${status.state === "running" ? " is-running" : ""}`}>{label}{status.errorSummary ? ` · ${status.errorSummary}` : ""}{status.state === "incomplete" && <button className="quiet-button" onClick={onRefresh}>Refresh</button>}</div>;
 }
 
 function Placeholder({ section }: { section: Exclude<Section, "Overview"> }) {
