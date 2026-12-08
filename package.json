@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test:ui": "node --experimental-strip-types --test src/treemap.test.mjs src/intelligence.test.mjs",
+    "test:ui": "node --experimental-strip-types --test src/treemap.test.mjs src/intelligence.test.mjs src/assistantModel.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

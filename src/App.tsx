@@ -4,6 +4,7 @@ import { isTauri, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { layoutTreemapItems, treemapExplorerTarget, treemapItemSizeLabel } from "./treemap";
 import { olderFileCutoffNs, sizeThresholdBytes } from "./intelligence";
+import Assistant from "./Assistant";
 import "./App.css";
 
 type Section = "Overview" | "Explorer" | "Intelligence" | "Assistant" | "Activity" | "Settings";
@@ -154,7 +155,7 @@ function App() {
         </header>
 
         {searchOpen && <SearchPanel onClose={closeSearch} onOpenResult={(result) => { setExplorerTarget({ rootId: result.rootId, path: parentPath(result.canonicalPath), highlight: result.canonicalPath }); setSection("Explorer"); closeSearch(); }} />}
-        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Explorer" ? <Explorer target={explorerTarget} onTargetChange={setExplorerTarget} /> : section === "Intelligence" ? <Intelligence onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
+        {section === "Overview" ? <Overview status={status} backendError={backendError} onOpenSettings={() => setSection("Settings")} onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Explorer" ? <Explorer target={explorerTarget} onTargetChange={setExplorerTarget} /> : section === "Intelligence" ? <Intelligence onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Assistant" ? <Assistant onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); setSection("Explorer"); }} /> : section === "Settings" ? <Settings /> : <Placeholder section={section} />}
       </main>
     </div>
   );

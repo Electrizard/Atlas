@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
 
+mod ai;
 mod duplicates;
 #[cfg(windows)]
 mod folder_picker;
@@ -32,6 +33,9 @@ struct ActiveScan {
 
 #[derive(Default)]
 struct DuplicateTasks(Arc<Mutex<Option<ActiveDuplicateAnalysis>>>);
+
+#[derive(Default)]
+struct AiTasks(Arc<Mutex<Option<Arc<AtomicBool>>>>);
 
 struct ActiveDuplicateAnalysis {
     analysis_id: i64,
@@ -100,6 +104,86 @@ fn lock_database(database: &AppDatabase) -> Result<MutexGuard<'_, Connection>, S
         .map_err(Clone::clone)?
         .lock()
         .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())
+}
+
+#[tauri::command]
+fn get_ai_settings(database: State<'_, AppDatabase>) -> Result<ai::AiSettings, String> {
+    let connection = lock_database(&database)?;
+    ai::read_settings(&connection)
+        .map_err(|_| "Atlas could not read assistant settings.".to_string())
+}
+
+#[tauri::command]
+fn save_ai_settings(
+    settings: ai::AiSettings,
+    database: State<'_, AppDatabase>,
+) -> Result<ai::AiSettings, String> {
+    settings.validate()?;
+    let connection = lock_database(&database)?;
+    ai::save_settings(&connection, &settings)
+        .map_err(|_| "Atlas could not save assistant settings.".to_string())?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn get_ai_status(database: State<'_, AppDatabase>) -> Result<ai::AiStatus, String> {
+    let settings = {
+        let connection = lock_database(&database)?;
+        ai::read_settings(&connection)
+            .map_err(|_| "Atlas could not read assistant settings.".to_string())?
+    };
+    tauri::async_runtime::spawn_blocking(move || ai::status_for(settings))
+        .await
+        .map_err(|_| "Atlas could not check local Ollama status.".to_string())
+}
+
+#[tauri::command]
+async fn ask_atlas(
+    request: ai::AssistantRequest,
+    database: State<'_, AppDatabase>,
+    tasks: State<'_, AiTasks>,
+) -> Result<ai::AssistantResponse, String> {
+    let database = database.0.as_ref().map_err(Clone::clone)?.clone();
+    let cancelled = ai::cancel_flag();
+    {
+        let mut active = tasks
+            .0
+            .lock()
+            .map_err(|_| "Assistant task state is unavailable.".to_string())?;
+        if active.is_some() {
+            return Err("Atlas is already answering a question.".into());
+        }
+        *active = Some(cancelled.clone());
+    }
+    let task_flag = cancelled.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        ai::respond(&database, &request.message, &task_flag)
+    })
+    .await
+    .map_err(|_| "Atlas could not complete the assistant request.".to_string());
+    if let Ok(mut active) = tasks.0.lock() {
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &cancelled))
+        {
+            *active = None;
+        }
+    }
+    result?
+}
+
+#[tauri::command]
+fn cancel_atlas_request(tasks: State<'_, AiTasks>) -> Result<bool, String> {
+    let active = tasks
+        .0
+        .lock()
+        .map_err(|_| "Assistant task state is unavailable.".to_string())?;
+    if let Some(cancelled) = active.as_ref() {
+        cancelled.store(true, Ordering::Relaxed);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -651,10 +735,16 @@ pub fn run() {
             ));
             app.manage(ScanTasks::default());
             app.manage(DuplicateTasks::default());
+            app.manage(AiTasks::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_app_status,
+            get_ai_settings,
+            save_ai_settings,
+            get_ai_status,
+            ask_atlas,
+            cancel_atlas_request,
             select_folder,
             get_selected_roots,
             add_selected_root,
