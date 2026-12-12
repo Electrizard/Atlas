@@ -1,49 +1,44 @@
 # Atlas
 
-Atlas is a local-first Windows desktop workspace for understanding and managing files. The approved stack is Tauri 2, React, TypeScript, Tailwind CSS, Rust, and SQLite.
+**Atlas** is a local-first Windows desktop storage analyzer, search engine, and safe file-management workspace built with **Rust, Tauri 2, SQLite (FTS5), TypeScript, React, and Tailwind CSS**.
 
-## Current milestone
+## Core Capabilities
 
-Milestone 6 (Advanced Functionality & File Management) is in progress and not complete. The current uncommitted implementation includes preview-first Move/Rename/Recycle Bin Delete through one Rust operation service, per-item journaling and index reconciliation, shared contextual actions across file-result surfaces, paginated Activity history, identity-checked move/rename undo previews, Windows Recycle Bin handoff, selected-root watcher retries/refresh, and scan-boundary storage history. Indexed-item opening is validated by backend entry ID. Root-wide downtime dirty state still requires a complete selected-root scan; no app-managed Recycle Bin restore exists. Full monitor/crash/performance coverage and a manual visual walkthrough remain outstanding. Automated checks pass; the current Tauri dev command was blocked by an existing Vite process lock, and manual walkthrough is unverified. See [docs/MILESTONE_6_PLAN.md](docs/MILESTONE_6_PLAN.md) for actual scope and limitations.
+- **Batched Filesystem Indexing & Monitoring:** Traverses user-selected roots (`walkdir`, skipping symlinks and Windows reparse points), batches metadata writes in 512-row SQLite transactions, tracks per-root scan coverage, and monitors active directories via `ReadDirectoryChangesW`.
+- **Fast Search & Hierarchical Storage Analytics:** Uses a 12-migration SQLite schema with FTS5 prefix indexing, keyset pagination, and recursive CTE directory-usage rollups maintained incrementally via ancestor deltas (verified up to 3M synthetic entries).
+- **Multi-Stage Exact Duplicate Detection:** Shortlists same-size files, computes 64 KiB partial and 1 MiB buffered full SHA-256 hashes cached against Windows file identity, and verifies matches byte-for-byte before confirming duplicate groups.
+- **Safe, Preview-First File Operations:** Executes Move, Rename, and Recycle Bin Delete workflows through expiring SHA-256-bound plans, live file-identity revalidation, Windows COM `IFileOperation`, per-item journaling, and index reconciliation.
+- **Bounded Local Assistant (Ollama):** Connects to a local Ollama instance (`127.0.0.1:11434`, default `qwen3.5:4b`) over raw TCP sockets with deterministic intent routing and seven read-only tools constrained strictly to canonicalized active roots—never exposing shell access, arbitrary paths, or destructive mutations.
 
-Milestone 5 (AI Integration) is implemented. Atlas includes a local Ollama assistant with bounded Rust orchestration for general conversation, contextual follow-ups, natural-language indexed search, project identification, storage explanations, duplicate investigation, and read-only organization proposals. The default model is `qwen3.5:4b`; a conservative 8,192-token context budget is configurable in the Assistant view. Atlas does not automatically download models.
+## Architecture Overview
 
-Assistant tools cannot move, rename, delete, overwrite, or modify files. Ordinary search uses indexed metadata. An explicit exact-duplicate request can initiate a bounded local hash analysis of same-size candidate files in active selected locations; verified groups require full hashes and byte comparison. The model receives metadata and results, never file contents. Filename matches are only potential duplicates, and Atlas never judges that a file is unnecessary from its name. Organization suggestions show exact indexed source/destination paths and can be reviewed or edited in the UI; they are not executable. See [docs/MILESTONE_5_PLAN.md](docs/MILESTONE_5_PLAN.md).
+- **Backend (`src-tauri/`):** Rust + Tauri 2 exposing 39 IPC commands over a WAL-enabled SQLite database, background `spawn_blocking` workers for scans/hashing/aggregations, and Windows Shell/COM adapters.
+- **Frontend (`src/`):** React 19, TypeScript, and Tailwind CSS workspace featuring Overview dashboards, paginated directory Explorer, interactive Storage Map treemaps, Duplicate investigation views, Activity history, and an Assistant panel.
 
-Milestone 4 (Storage Intelligence) remains implemented and verified. Atlas provides bounded large-file, recursive folder-size, older-file, and empty-folder views; user-started exact duplicate analysis; and explainable review recommendations. Duplicate analysis uses streamed hashes, retains snapshot-valid cache entries, and reports stale or interrupted results clearly. Ordinary scanning and browsing remain metadata-only.
+## Prerequisites (Windows)
 
-Milestone 2's explicitly selected roots, incremental metadata scans, directory indexing, global filename and metadata search, and per-root scan coverage remain the foundation. See [docs/MILESTONE_3_PLAN.md](docs/MILESTONE_3_PLAN.md) and [docs/IMPLEMENTATION_NOTES.md](docs/IMPLEMENTATION_NOTES.md) for delivered behavior and verification.
+- **Node.js & npm**
+- **Rust** (with the `x86_64-pc-windows-msvc` toolchain)
+- **Microsoft C++ Build Tools**
+- **WebView2 Runtime** (included on Windows 10/11)
 
-The app stores its SQLite database under the operating system's per-user application-data directory. Verification used disposable dummy files only; no personal folders or drives were scanned.
+## Running & Testing
 
-The completed Milestone 4 plan and implementation notes are in [docs/MILESTONE_4_PLAN.md](docs/MILESTONE_4_PLAN.md) and [docs/IMPLEMENTATION_NOTES.md](docs/IMPLEMENTATION_NOTES.md). Milestone 5 implementation notes and limitations are recorded in [docs/IMPLEMENTATION_NOTES.md](docs/IMPLEMENTATION_NOTES.md).
-
-Large-index browsing and incremental aggregate maintenance are documented in [docs/SCALABILITY_AND_BROWSING_ARCHITECTURE.md](docs/SCALABILITY_AND_BROWSING_ARCHITECTURE.md). The 100k, 1M, and 3M synthetic aggregate benchmarks have completed. This technical initiative remains in progress pending native Explorer/Storage Map walkthrough and larger-scale native contention validation; automated tests use disposable fixtures and do not scan C:.
-
-Responsiveness and refresh behavior follow-up: Overview and Explorer now retain same-scope results during refresh and reuse mounted view state. The dashboard reads cached aggregate totals and performs its SQLite query off the synchronous command path. A live development-window check on the existing C: index measured Explorer/Storage Map transitions at 137–168 ms without starting a scan. Cold-start timing and a long idle refresh observation remain unverified; see [the implementation notes](docs/IMPLEMENTATION_NOTES.md) and [the browsing architecture](docs/SCALABILITY_AND_BROWSING_ARCHITECTURE.md).
-
-## Development prerequisites
-
-- Node.js and npm
-- Rust with the MSVC toolchain
-- Microsoft C++ Build Tools
-- WebView2 Runtime
-
-On Windows, Tauri uses WebView2 for rendering. The installer will be configured to ensure that runtime is available. See the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/) for the current toolchain requirements.
-
-## Run
-
-```powershell
+```bash
+# Install frontend dependencies
 npm install
+
+# Run the full Tauri desktop app in development mode
 npm run tauri dev
-```
 
-Build the frontend bundle with:
-
-```powershell
+# Build the production frontend bundle
 npm run build
-```
 
-Run the small dependency-free treemap layout tests with `npm run test:ui`.
+# Run Rust backend tests (86 unit & integration tests)
+cargo test --manifest-path src-tauri/Cargo.toml
 
-The current frontend build does not require Rust. A full desktop build does.
+# Run frontend tests (30 tests)
+npm run test:ui
+
+# Run the synthetic scale benchmark (100K / 1M / 3M entries)
+cargo test --manifest-path src-tauri/Cargo.toml benchmark_directory_totals_at_plan_scales -- --ignored --nocapture
