@@ -22,6 +22,8 @@ const HASH_VERSION: i64 = 1;
 const PAGE_SIZE: i64 = 64;
 const HASH_BUFFER_SIZE: usize = 1024 * 1024;
 const PARTIAL_CHUNK_SIZE: usize = 64 * 1024;
+pub const AI_MAX_CANDIDATES: u64 = 1_000;
+pub const AI_MAX_CANDIDATE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct AnalysisStart {
@@ -138,6 +140,31 @@ pub fn begin_analysis(connection: &mut Connection) -> rusqlite::Result<AnalysisS
         analysis_id: connection.last_insert_rowid(),
         root_ids,
         coverage_complete,
+    })
+}
+
+/// Estimates duplicate-analysis work from the selected-location index without opening files.
+/// AI-triggered analysis checks this budget before using the existing cached hashing pipeline.
+pub fn ai_candidate_work(connection: &Connection) -> rusqlite::Result<(u64, u64)> {
+    let roots = repository::list_selected_roots(connection)?
+        .into_iter()
+        .filter(|root| root.is_active)
+        .map(|root| root.root_id)
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok((0, 0));
+    }
+    let (filter, values) = root_filter(&roots);
+    let sql = format!(
+        "SELECT COUNT(*),COALESCE(SUM(size_bytes),0) FROM indexed_entries e
+         WHERE e.root_id IN ({filter}) AND e.entry_state='present' AND e.entry_kind='file'
+         AND e.size_bytes IS NOT NULL AND e.size_bytes IN
+           (SELECT size_bytes FROM indexed_entries WHERE root_id IN ({filter})
+            AND entry_state='present' AND entry_kind='file' AND size_bytes IS NOT NULL
+            GROUP BY size_bytes HAVING COUNT(*)>1)"
+    );
+    connection.query_row(&sql, params_from_iter(values), |row| {
+        Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
     })
 }
 
@@ -1261,6 +1288,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cache_after, cache_before);
+    }
+
+    #[test]
+    fn ai_duplicate_work_estimate_is_scoped_to_active_indexed_roots() {
+        let (_fixture, database, _) = scanned_fixture();
+        assert_eq!(
+            ai_candidate_work(&database.lock().unwrap()).unwrap(),
+            (5, 9 * 1024 * 1024)
+        );
+        database
+            .lock()
+            .unwrap()
+            .execute("UPDATE selected_roots SET is_active=0 WHERE root_id=1", [])
+            .unwrap();
+        assert_eq!(
+            ai_candidate_work(&database.lock().unwrap()).unwrap(),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn ai_duplicate_work_estimate_is_limited_to_active_indexed_roots_and_candidates() {
+        let (_fixture, database, _) = scanned_fixture();
+        let work = ai_candidate_work(&database.lock().unwrap()).unwrap();
+        assert_eq!(work, (5, 9 * 1024 * 1024));
+        database
+            .lock()
+            .unwrap()
+            .execute("UPDATE selected_roots SET is_active=0 WHERE root_id=1", [])
+            .unwrap();
+        assert_eq!(
+            ai_candidate_work(&database.lock().unwrap()).unwrap(),
+            (0, 0)
+        );
     }
 
     #[test]

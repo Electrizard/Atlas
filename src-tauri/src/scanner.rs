@@ -7,7 +7,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::Connection;
@@ -25,6 +25,9 @@ pub struct ScanProgressSnapshot {
     pub progress: ScanProgress,
     pub changes: UpsertCounts,
     pub state: &'static str,
+    pub phase: &'static str,
+    pub elapsed_seconds: u64,
+    pub progress_updated_at_unix: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +58,8 @@ pub fn run_scan(
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| !is_excluded(entry.path(), &exclusion_keys));
+    let started = Instant::now();
+    let mut last_progress_write = Instant::now();
 
     let mut progress = ScanProgress::default();
     let mut changes = UpsertCounts::default();
@@ -62,11 +67,15 @@ pub fn run_scan(
     let mut outcome = ScanOutcome::Complete;
     let mut error_summary = None;
 
-    for next in walker {
+    let mut walker = walker;
+    loop {
         if cancelled.load(Ordering::Acquire) {
             outcome = ScanOutcome::Cancelled;
             break;
         }
+        let Some(next) = walker.next() else {
+            break;
+        };
 
         let entry = match next {
             Ok(entry) => entry,
@@ -76,16 +85,51 @@ pub fn run_scan(
                 if error_summary.is_none() {
                     error_summary = Some(format!("A folder or item could not be read: {error}"));
                 }
+                if error
+                    .io_error()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                {
+                    progress.access_errors += 1;
+                }
+                if let Err(error) = publish_progress_if_due(
+                    connection,
+                    scan_id,
+                    progress,
+                    changes,
+                    &started,
+                    &mut last_progress_write,
+                    &mut report,
+                ) {
+                    outcome = ScanOutcome::Failed;
+                    error_summary = Some(error);
+                    break;
+                }
                 continue;
             }
         };
 
         let file_type = entry.file_type();
+        if file_type.is_dir() {
+            progress.directories_discovered += 1;
+        }
         if file_type.is_symlink() {
             progress.entries_skipped += 1;
             outcome = ScanOutcome::Partial;
             if error_summary.is_none() {
                 error_summary = Some("A symbolic link or reparse point was skipped to keep scanning within the selected scope.".to_string());
+            }
+            if let Err(error) = publish_progress_if_due(
+                connection,
+                scan_id,
+                progress,
+                changes,
+                &started,
+                &mut last_progress_write,
+                &mut report,
+            ) {
+                outcome = ScanOutcome::Failed;
+                error_summary = Some(error);
+                break;
             }
             continue;
         }
@@ -94,9 +138,28 @@ pub fn run_scan(
             Ok(metadata) => metadata,
             Err(error) => {
                 progress.entries_skipped += 1;
+                if error
+                    .io_error()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                {
+                    progress.access_errors += 1;
+                }
                 outcome = ScanOutcome::Partial;
                 if error_summary.is_none() {
                     error_summary = Some(format!("An item's metadata could not be read: {error}"));
+                }
+                if let Err(error) = publish_progress_if_due(
+                    connection,
+                    scan_id,
+                    progress,
+                    changes,
+                    &started,
+                    &mut last_progress_write,
+                    &mut report,
+                ) {
+                    outcome = ScanOutcome::Failed;
+                    error_summary = Some(error);
+                    break;
                 }
                 continue;
             }
@@ -113,6 +176,19 @@ pub fn run_scan(
                         "A reparse point was skipped to keep scanning within the selected scope."
                             .to_string(),
                     );
+                }
+                if let Err(error) = publish_progress_if_due(
+                    connection,
+                    scan_id,
+                    progress,
+                    changes,
+                    &started,
+                    &mut last_progress_write,
+                    &mut report,
+                ) {
+                    outcome = ScanOutcome::Failed;
+                    error_summary = Some(error);
+                    break;
                 }
                 continue;
             }
@@ -133,23 +209,83 @@ pub fn run_scan(
                 if error_summary.is_none() {
                     error_summary = Some(error);
                 }
+                if let Err(error) = publish_progress_if_due(
+                    connection,
+                    scan_id,
+                    progress,
+                    changes,
+                    &started,
+                    &mut last_progress_write,
+                    &mut report,
+                ) {
+                    outcome = ScanOutcome::Failed;
+                    error_summary = Some(error);
+                    break;
+                }
             }
         }
 
         if batch.len() >= WRITE_BATCH_SIZE {
-            flush_batch(connection, scan_id, &mut batch, &mut progress, &mut changes)?;
+            match flush_batch(
+                connection,
+                scan_id,
+                &mut batch,
+                &mut progress,
+                &mut changes,
+                Some(cancelled),
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    outcome = ScanOutcome::Cancelled;
+                    batch.clear();
+                    break;
+                }
+                Err(error) => {
+                    outcome = ScanOutcome::Failed;
+                    error_summary = Some(error);
+                    break;
+                }
+            }
             report(ScanProgressSnapshot {
                 progress,
                 changes,
                 state: "running",
+                phase: "enumerating",
+                elapsed_seconds: started.elapsed().as_secs(),
+                progress_updated_at_unix: unix_now(),
             });
+            last_progress_write = Instant::now();
+        } else if let Err(error) = publish_progress_if_due(
+            connection,
+            scan_id,
+            progress,
+            changes,
+            &started,
+            &mut last_progress_write,
+            &mut report,
+        ) {
+            outcome = ScanOutcome::Failed;
+            error_summary = Some(error);
+            break;
         }
     }
 
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) && outcome != ScanOutcome::Failed {
         outcome = ScanOutcome::Cancelled;
     }
-    flush_batch(connection, scan_id, &mut batch, &mut progress, &mut changes)?;
+    if !batch.is_empty() && outcome != ScanOutcome::Cancelled {
+        if let Err(error) = flush_batch(
+            connection,
+            scan_id,
+            &mut batch,
+            &mut progress,
+            &mut changes,
+            None,
+        ) {
+            outcome = ScanOutcome::Failed;
+            error_summary = Some(error);
+        }
+    }
 
     let missing = {
         let mut database = connection
@@ -171,6 +307,9 @@ pub fn run_scan(
         progress,
         changes,
         state: outcome.as_str(),
+        phase: "complete",
+        elapsed_seconds: started.elapsed().as_secs(),
+        progress_updated_at_unix: unix_now(),
     });
 
     Ok(ScanSummary {
@@ -182,29 +321,76 @@ pub fn run_scan(
     })
 }
 
+fn publish_progress_if_due(
+    connection: &Mutex<Connection>,
+    scan_id: i64,
+    progress: ScanProgress,
+    changes: UpsertCounts,
+    started: &Instant,
+    last_progress_write: &mut Instant,
+    report: &mut impl FnMut(ScanProgressSnapshot),
+) -> Result<(), String> {
+    if last_progress_write.elapsed() < Duration::from_secs(1) {
+        return Ok(());
+    }
+    let database = connection
+        .lock()
+        .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
+    repository::update_scan_progress(&database, scan_id, progress)
+        .map_err(|_| "Atlas could not save scan progress.".to_string())?;
+    report(ScanProgressSnapshot {
+        progress,
+        changes,
+        state: "running",
+        phase: "enumerating",
+        elapsed_seconds: started.elapsed().as_secs(),
+        progress_updated_at_unix: unix_now(),
+    });
+    *last_progress_write = Instant::now();
+    Ok(())
+}
+
 fn flush_batch(
     connection: &Mutex<Connection>,
     scan_id: i64,
     batch: &mut Vec<EntryMetadata>,
     progress: &mut ScanProgress,
     aggregate: &mut UpsertCounts,
-) -> Result<(), String> {
+    cancelled: Option<&AtomicBool>,
+) -> Result<bool, String> {
     if batch.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let mut database = connection
         .lock()
         .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
-    let counts = repository::upsert_entries(&mut database, scan_id, batch)
-        .map_err(|_| "Atlas could not save a batch of file metadata.".to_string())?;
+    let counts = if let Some(cancelled) = cancelled {
+        let Some(counts) =
+            repository::upsert_entries_cancellable(&mut database, scan_id, batch, cancelled)
+                .map_err(|_| "Atlas could not save a batch of file metadata.".to_string())?
+        else {
+            return Ok(false);
+        };
+        counts
+    } else {
+        repository::upsert_entries(&mut database, scan_id, batch)
+            .map_err(|_| "Atlas could not save a batch of file metadata.".to_string())?
+    };
     aggregate.added += counts.added;
     aggregate.modified += counts.modified;
     aggregate.unchanged += counts.unchanged;
     aggregate.moved += counts.moved;
+    batch.clear();
     repository::update_scan_progress(&database, scan_id, *progress)
         .map_err(|_| "Atlas could not save scan progress.".to_string())?;
-    batch.clear();
-    Ok(())
+    Ok(true)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 fn entry_metadata(
@@ -213,7 +399,173 @@ fn entry_metadata(
     root_path: &Path,
     is_directory: bool,
 ) -> Result<EntryMetadata, String> {
-    let entry_path = entry.path().to_path_buf();
+    metadata_for_path(entry.path(), metadata, root_path, is_directory)
+}
+
+/// Reconciles one bounded watcher-selected directory subtree. The run remains partial at the
+/// selected-root level, so consumers never mistake a local refresh for full-root coverage.
+pub fn run_targeted_refresh(
+    connection: &Mutex<Connection>,
+    root_id: i64,
+    requested_path: &Path,
+) -> Result<TargetedRefreshResult, String> {
+    const TARGET_LIMIT: usize = 10_000;
+    let (root_path, exclusions, scan_id, scope_key, dirty_scope_watermark) = {
+        let mut db = connection
+            .lock()
+            .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
+        let root = repository::list_selected_roots(&db)
+            .map_err(|_| "Atlas could not read the selected location.".to_string())?
+            .into_iter()
+            .find(|r| r.root_id == root_id && r.is_active)
+            .ok_or_else(|| "The monitored selected location is no longer active.".to_string())?;
+        let exclusions = repository::list_exclusions(&db, root_id)
+            .map_err(|_| "Atlas could not read selected-location exclusions.".to_string())?
+            .into_iter()
+            .map(|x| x.canonical_path)
+            .collect::<Vec<_>>();
+        let scope=requested_path.canonicalize().map_err(|_|"The changed folder is missing or inaccessible; selected-root reconciliation is required.".to_string())?;
+        let display_scope = display_path(&scope);
+        let in_root = display_scope.eq_ignore_ascii_case(&root.canonical_path)
+            || is_strict_descendant(&root.canonical_path, &display_scope);
+        if !in_root {
+            return Err("The changed folder resolved outside the selected location.".into());
+        }
+        for exclusion in &exclusions {
+            if display_scope.eq_ignore_ascii_case(exclusion)
+                || is_strict_descendant(exclusion, &display_scope)
+            {
+                return Err("The changed folder is excluded from indexing.".into());
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&scope)
+            .map_err(|_| "The changed folder is inaccessible.".to_string())?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse(&metadata) {
+            return Err(
+                "Targeted refresh requires a normal folder inside the selected location.".into(),
+            );
+        }
+        let scope_key = path_key(&scope);
+        let scan_id =
+            repository::begin_targeted_scan(&mut db, root_id, &scope_key).map_err(|_| {
+                "A scan or file operation is active for this selected location.".to_string()
+            })?;
+        let dirty_scope_watermark = db
+            .query_row(
+                "SELECT dirty_scope_watermark FROM scan_runs WHERE scan_id=?1",
+                [scan_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| "Atlas could not read the reconciliation boundary.".to_string())?;
+        (
+            root.canonical_path,
+            exclusions,
+            scan_id,
+            scope_key,
+            dirty_scope_watermark,
+        )
+    };
+    let mut progress = ScanProgress::default();
+    let result = (|| {
+        let root = Path::new(&root_path).canonicalize().map_err(|_| {
+            "The selected location is inaccessible during targeted refresh.".to_string()
+        })?;
+        let scope = requested_path
+            .canonicalize()
+            .map_err(|_| "The changed folder disappeared before refresh.".to_string())?;
+        let exclusion_keys = exclusions
+            .iter()
+            .map(|p| path_key(Path::new(p)))
+            .collect::<Vec<_>>();
+        let mut batch = Vec::with_capacity(WRITE_BATCH_SIZE);
+        let mut count = 0usize;
+        for next in WalkDir::new(&scope)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| !is_excluded(entry.path(), &exclusion_keys))
+        {
+            let entry=next.map_err(|_|"A changed subtree could not be completely enumerated; no stale entries were removed.".to_string())?;
+            let metadata=std::fs::symlink_metadata(entry.path()).map_err(|_|"A changed subtree item disappeared during refresh; no stale entries were removed.".to_string())?;
+            if metadata.file_type().is_symlink() || is_reparse(&metadata) {
+                return Err("A changed subtree contains a link or reparse point; no stale entries were removed.".into());
+            }
+            let item = metadata_for_path(entry.path(), &metadata, &root, metadata.is_dir())?;
+            if item.entry_kind == EntryKind::Directory {
+                progress.directories_discovered += 1;
+            }
+            if item.entry_kind == EntryKind::Directory {
+                progress.directories_visited += 1;
+            } else {
+                progress.files_visited += 1;
+            }
+            count += 1;
+            if count > TARGET_LIMIT {
+                return Err("The changed subtree exceeded the targeted-refresh safety limit; run a selected-root scan.".into());
+            }
+            batch.push(item);
+            if batch.len() >= WRITE_BATCH_SIZE {
+                let mut db = connection.lock().map_err(|_| {
+                    "Atlas's local database is temporarily unavailable.".to_string()
+                })?;
+                repository::upsert_entries(&mut db, scan_id, &batch)
+                    .map_err(|_| "Atlas could not update the changed subtree index.".to_string())?;
+                batch.clear();
+                repository::update_scan_progress(&db, scan_id, progress)
+                    .map_err(|_| "Atlas could not save targeted-refresh progress.".to_string())?;
+            }
+        }
+        if !batch.is_empty() {
+            let mut db = connection
+                .lock()
+                .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
+            repository::upsert_entries(&mut db, scan_id, &batch)
+                .map_err(|_| "Atlas could not update the changed subtree index.".to_string())?;
+            batch.clear();
+            repository::update_scan_progress(&db, scan_id, progress)
+                .map_err(|_| "Atlas could not save targeted-refresh progress.".to_string())?;
+        }
+        let mut db = connection
+            .lock()
+            .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
+        repository::finish_targeted_refresh(&mut db, scan_id, &scope_key, progress).map_err(
+            |_| "Atlas could not finish the changed-subtree reconciliation.".to_string(),
+        )?;
+        Ok(count as u64)
+    })();
+    if result.is_err() {
+        if let Ok(mut db) = connection.lock() {
+            let _ = repository::finish_scan(
+                &mut db,
+                scan_id,
+                ScanOutcome::Failed,
+                progress,
+                result.as_ref().err().map(String::as_str),
+            );
+        }
+    }
+    result.map(|entries_seen| TargetedRefreshResult {
+        scan_id,
+        entries_seen,
+        scope_path_key: scope_key,
+        dirty_scope_watermark,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetedRefreshResult {
+    pub scan_id: i64,
+    pub entries_seen: u64,
+    pub scope_path_key: String,
+    pub dirty_scope_watermark: i64,
+}
+
+pub fn metadata_for_path(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    root_path: &Path,
+    is_directory: bool,
+) -> Result<EntryMetadata, String> {
+    let entry_path = path.to_path_buf();
     let canonical_path = display_path(&entry_path);
     let relative_path = entry_path
         .strip_prefix(root_path)
@@ -226,7 +578,10 @@ fn entry_metadata(
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| canonical_path.clone())
     } else {
-        entry.file_name().to_string_lossy().to_string()
+        entry_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| canonical_path.clone())
     };
     let parent_path_key = if relative_path.is_empty() {
         None
@@ -303,6 +658,16 @@ fn is_excluded(candidate: &Path, exclusion_keys: &[String]) -> bool {
     })
 }
 
+#[cfg(windows)]
+fn is_reparse(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+#[cfg(not(windows))]
+fn is_reparse(_: &std::fs::Metadata) -> bool {
+    false
+}
+
 fn system_time_to_unix_ns(value: SystemTime) -> Option<i64> {
     let duration = value.duration_since(SystemTime::UNIX_EPOCH).ok()?;
     i64::try_from(duration.as_nanos()).ok()
@@ -327,7 +692,7 @@ mod tests {
         scope::validate_selected_directory,
     };
 
-    use super::run_scan;
+    use super::{run_scan, run_targeted_refresh};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
@@ -387,6 +752,140 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_large_scan_persists_progress_and_does_not_complete_coverage() {
+        let fixture = TempFixture::new();
+        let root = fixture.root();
+        for index in 0..1_400 {
+            fs::write(root.join(format!("entry-{index:04}.txt")), b"fixture").unwrap();
+        }
+        let (database, root_id) = database_for(&root);
+        let cancelled = AtomicBool::new(false);
+        let scan_id = repository::begin_scan(&mut database.lock().unwrap(), root_id).unwrap();
+        let mut running_updates = 0;
+        let summary = run_scan(&database, scan_id, &root, &[], &cancelled, |snapshot| {
+            if snapshot.state == "running" {
+                running_updates += 1;
+                cancelled.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+
+        assert_eq!(summary.outcome, ScanOutcome::Cancelled);
+        assert!(
+            running_updates >= 1,
+            "batch progress is emitted before cancellation is observed"
+        );
+        assert!(summary.progress.files_visited > 0);
+        assert!(summary.progress.files_visited < 1_400);
+        assert_eq!(summary.missing, 0);
+
+        let connection = database.lock().unwrap();
+        let status = repository::scan_status_by_id(&connection, scan_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "cancelled");
+        assert!(!status.coverage_complete);
+        assert_eq!(status.files_visited, summary.progress.files_visited);
+        assert_eq!(status.entries_added, summary.changes.added);
+    }
+
+    #[test]
+    fn targeted_refresh_reconciles_only_the_changed_subtree_and_stays_partial() {
+        let fixture = TempFixture::new();
+        let root = fixture.root();
+        let watched = root.join("watched");
+        fs::create_dir(&watched).unwrap();
+        let stale = watched.join("stale.txt");
+        fs::write(&stale, b"old").unwrap();
+        let unrelated = root.join("unrelated.txt");
+        fs::write(&unrelated, b"keep").unwrap();
+        let (database, root_id) = database_for(&root);
+        let cancelled = AtomicBool::new(false);
+        scan(&database, root_id, &root, &[], &cancelled);
+        fs::remove_file(&stale).unwrap();
+        let added = watched.join("added.txt");
+        fs::write(&added, b"new").unwrap();
+        run_targeted_refresh(&database, root_id, &watched)
+            .expect("bounded subtree refresh completes");
+        let connection = database.lock().unwrap();
+        let stale_state: String = connection
+            .query_row(
+                "SELECT entry_state FROM indexed_entries WHERE canonical_path=?1",
+                [stale.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let added_state: String = connection
+            .query_row(
+                "SELECT entry_state FROM indexed_entries WHERE canonical_path=?1",
+                [added.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let unrelated_state: String = connection
+            .query_row(
+                "SELECT entry_state FROM indexed_entries WHERE canonical_path=?1",
+                [unrelated.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let latest:(String,bool)=connection.query_row("SELECT state,coverage_complete FROM scan_runs WHERE root_id=?1 ORDER BY scan_id DESC LIMIT 1",[root_id],|r|Ok((r.get(0)?,r.get::<_,i64>(1)?!=0))).unwrap();
+        assert_eq!(stale_state, "missing");
+        assert_eq!(added_state, "present");
+        assert_eq!(unrelated_state, "present");
+        assert_eq!(latest, ("partial".into(), false));
+    }
+
+    #[test]
+    fn failed_targeted_reconciliation_preserves_dirty_state_and_can_be_retried() {
+        let fixture = TempFixture::new();
+        let root = fixture.root();
+        let watched = root.join("watched");
+        fs::create_dir(&watched).unwrap();
+        fs::write(watched.join("indexed.txt"), b"before").unwrap();
+        let (database, root_id) = database_for(&root);
+        let cancelled = AtomicBool::new(false);
+        scan(&database, root_id, &root, &[], &cancelled);
+        let scope_key = watched.to_string_lossy().replace('/', "\\").to_lowercase();
+        database.lock().unwrap().execute(
+            "INSERT INTO index_dirty_scopes(root_id,path_key,reason) VALUES(?1,?2,'test watcher change')",
+            rusqlite::params![root_id, scope_key],
+        ).unwrap();
+
+        fs::remove_dir_all(&watched).unwrap();
+        assert!(run_targeted_refresh(&database, root_id, &watched).is_err());
+        let dirty_after_failure: bool = database.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_dirty_scopes WHERE root_id=?1 AND state='dirty' AND path_key=?2)",
+            rusqlite::params![root_id, scope_key],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(
+            dirty_after_failure,
+            "failed refresh must not clear the dirty scope"
+        );
+
+        fs::create_dir(&watched).unwrap();
+        fs::write(watched.join("indexed.txt"), b"after retry").unwrap();
+        let refresh = run_targeted_refresh(&database, root_id, &watched).unwrap();
+        crate::monitor::resolve_dirty(
+            &database,
+            root_id,
+            &refresh.scope_path_key,
+            refresh.dirty_scope_watermark,
+        )
+        .unwrap();
+        let dirty_after_retry: bool = database.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_dirty_scopes WHERE root_id=?1 AND state='dirty' AND path_key=?2)",
+            rusqlite::params![root_id, scope_key],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(
+            !dirty_after_retry,
+            "only the successfully reconciled scope should clear"
+        );
+    }
+
+    #[test]
     fn scan_indexes_mcmeta_and_real_sizes_for_treemap_children() {
         let fixture = TempFixture::new();
         let root = fixture.root();
@@ -402,7 +901,8 @@ mod tests {
         let summary = scan(&database, root_id, &root, &no_exclusions, &not_cancelled);
         assert_eq!(summary.outcome, ScanOutcome::Complete);
 
-        let connection = database.lock().unwrap();
+        let mut connection = database.lock().unwrap();
+        repository::ensure_directory_usage_for_root(&mut connection, root_id).unwrap();
         let metadata_size: i64 = connection
             .query_row(
                 "SELECT size_bytes FROM indexed_entries WHERE root_id = ?1 AND name = 'pack.mcmeta' AND entry_state = 'present'",

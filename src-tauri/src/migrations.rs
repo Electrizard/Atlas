@@ -206,6 +206,130 @@ CREATE TABLE directory_usage (
 CREATE INDEX directory_usage_largest ON directory_usage(root_id,total_bytes DESC,path_key);
 "#;
 
+const MILESTONE_6_OPERATION_SCHEMA: &str = r#"
+ALTER TABLE indexed_entries ADD COLUMN last_operation_id INTEGER;
+
+CREATE TABLE operation_plans (
+    plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_kind TEXT NOT NULL CHECK(operation_kind IN ('move','rename','delete')),
+    plan_json TEXT NOT NULL,
+    preview_digest TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('preview','approved','consumed','expired','invalidated')),
+    created_at_unix INTEGER NOT NULL DEFAULT(unixepoch()),
+    expires_at_unix INTEGER NOT NULL,
+    approved_at_unix INTEGER,
+    consumed_at_unix INTEGER,
+    UNIQUE(plan_id,preview_digest)
+);
+CREATE INDEX operation_plans_expiry ON operation_plans(state,expires_at_unix);
+
+CREATE TABLE operations (
+    operation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER NOT NULL UNIQUE REFERENCES operation_plans(plan_id),
+    operation_kind TEXT NOT NULL CHECK(operation_kind IN ('move','rename','delete')),
+    state TEXT NOT NULL CHECK(state IN ('running','completed','failed','partial','cancelled','needs_review')),
+    reconciliation_state TEXT NOT NULL CHECK(reconciliation_state IN ('pending','running','completed','dirty','failed','needs_review')),
+    started_at_unix INTEGER NOT NULL DEFAULT(unixepoch()),
+    finished_at_unix INTEGER,
+    error_summary TEXT,
+    recovery_state TEXT NOT NULL DEFAULT 'unavailable' CHECK(recovery_state IN ('available','unavailable','needs_review'))
+);
+CREATE INDEX operations_history ON operations(started_at_unix DESC,operation_id DESC);
+CREATE INDEX operations_recovery ON operations(state,reconciliation_state);
+
+CREATE TABLE operation_items (
+    operation_item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id INTEGER NOT NULL REFERENCES operations(operation_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    entry_id INTEGER,
+    root_id INTEGER NOT NULL,
+    entry_kind TEXT NOT NULL CHECK(entry_kind IN ('file','directory')),
+    source_path TEXT NOT NULL,
+    source_path_key TEXT NOT NULL,
+    destination_path TEXT,
+    destination_path_key TEXT,
+    before_json TEXT NOT NULL,
+    filesystem_state TEXT NOT NULL DEFAULT 'pending' CHECK(filesystem_state IN ('pending','succeeded','failed','skipped','ambiguous')),
+    filesystem_outcome_json TEXT,
+    index_state TEXT NOT NULL DEFAULT 'pending' CHECK(index_state IN ('pending','completed','dirty','failed','needs_review')),
+    error_summary TEXT,
+    UNIQUE(operation_id,ordinal)
+);
+CREATE INDEX operation_items_entry ON operation_items(entry_id,operation_id);
+CREATE INDEX operation_items_reconcile ON operation_items(operation_id,filesystem_state,index_state);
+
+CREATE TABLE index_dirty_scopes (
+    dirty_scope_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_id INTEGER NOT NULL,
+    path_key TEXT,
+    operation_id INTEGER REFERENCES operations(operation_id) ON DELETE SET NULL,
+    reason TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'dirty' CHECK(state IN ('dirty','resolved')),
+    created_at_unix INTEGER NOT NULL DEFAULT(unixepoch()),
+    resolved_at_unix INTEGER
+);
+CREATE INDEX index_dirty_scopes_active ON index_dirty_scopes(root_id,state,path_key);
+"#;
+
+const MILESTONE_6_STORAGE_HISTORY_SCHEMA: &str = r#"
+CREATE TABLE storage_snapshots (
+    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_id INTEGER,
+    root_path TEXT NOT NULL,
+    indexed_bytes INTEGER NOT NULL CHECK(indexed_bytes >= 0),
+    file_count INTEGER NOT NULL CHECK(file_count >= 0),
+    directory_count INTEGER NOT NULL CHECK(directory_count >= 0),
+    coverage_state TEXT NOT NULL CHECK(coverage_state IN ('complete','partial','never_scanned','dirty')),
+    source TEXT NOT NULL CHECK(source IN ('scan','monitor_reconcile','startup_sample')),
+    source_scan_id INTEGER,
+    sampled_at_unix INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE INDEX storage_snapshots_time ON storage_snapshots(sampled_at_unix DESC,snapshot_id DESC);
+CREATE INDEX storage_snapshots_root_time ON storage_snapshots(root_id,sampled_at_unix DESC,snapshot_id DESC);
+
+CREATE TABLE monitor_roots (
+    root_id INTEGER PRIMARY KEY,
+    root_path TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('starting','watching','dirty','unavailable','stopped')),
+    last_event_at_unix INTEGER,
+    last_reconcile_at_unix INTEGER,
+    error_summary TEXT,
+    updated_at_unix INTEGER NOT NULL DEFAULT(unixepoch())
+);
+"#;
+
+const MILESTONE_6_SCAN_RELIABILITY_SCHEMA: &str = r#"
+ALTER TABLE scan_runs ADD COLUMN scan_kind TEXT NOT NULL DEFAULT 'full' CHECK(scan_kind IN ('full','targeted'));
+ALTER TABLE scan_runs ADD COLUMN directories_discovered INTEGER NOT NULL DEFAULT 0 CHECK(directories_discovered >= 0);
+ALTER TABLE scan_runs ADD COLUMN access_errors INTEGER NOT NULL DEFAULT 0 CHECK(access_errors >= 0);
+ALTER TABLE scan_runs ADD COLUMN phase TEXT NOT NULL DEFAULT 'enumerating';
+ALTER TABLE scan_runs ADD COLUMN progress_updated_at_unix INTEGER;
+CREATE INDEX scan_runs_root_kind_id ON scan_runs(root_id,scan_kind,scan_id DESC);
+UPDATE scan_runs SET scan_kind='targeted'
+WHERE error_summary LIKE 'Targeted filesystem change reconciliation%'
+   OR error_summary LIKE 'The changed subtree%'
+   OR (state='running' AND directories_visited=0 AND files_visited=0
+       AND (entries_added+entries_modified+entries_unchanged)>0);
+"#;
+
+const SCALABLE_BROWSING_SCHEMA: &str = r#"
+CREATE INDEX indexed_entries_parent_file_size
+ON indexed_entries(root_id,parent_path_key,size_bytes DESC,name COLLATE NOCASE,entry_id)
+WHERE entry_state='present' AND entry_kind='file';
+"#;
+
+const INCREMENTAL_DIRECTORY_USAGE_SCHEMA: &str = r#"
+ALTER TABLE scan_runs ADD COLUMN aggregate_baseline_ready INTEGER NOT NULL DEFAULT 0 CHECK(aggregate_baseline_ready IN (0,1));
+ALTER TABLE directory_usage_state ADD COLUMN baseline_valid INTEGER NOT NULL DEFAULT 0 CHECK(baseline_valid IN (0,1));
+UPDATE directory_usage_state SET baseline_valid=1 WHERE state='ready';
+CREATE TABLE scan_directory_usage_path_changes (
+    scan_id INTEGER NOT NULL REFERENCES scan_runs(scan_id) ON DELETE CASCADE,
+    root_id INTEGER NOT NULL REFERENCES selected_roots(root_id) ON DELETE CASCADE,
+    old_path_key TEXT NOT NULL,
+    PRIMARY KEY(scan_id,root_id,old_path_key)
+);
+"#;
+
 pub fn migrate(connection: &mut Connection) -> Result<(), String> {
     connection
         .execute_batch(
@@ -328,6 +452,138 @@ pub fn migrate(connection: &mut Connection) -> Result<(), String> {
             .map_err(|_| "Atlas could not save the directory summary index schema.".to_string())?;
     }
 
+    if current_version < 6 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch(MILESTONE_6_OPERATION_SCHEMA)
+            .map_err(|error| format!("Atlas could not prepare safe operation history: {error}"))?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (6, unixepoch())",
+                [],
+            )
+            .map_err(|_| "Atlas could not record the operation schema version.".to_string())?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save the operation schema.".to_string())?;
+    }
+
+    if current_version < 7 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch(MILESTONE_6_STORAGE_HISTORY_SCHEMA)
+            .map_err(|error| format!("Atlas could not prepare local storage history: {error}"))?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (7, unixepoch())",
+                [],
+            )
+            .map_err(|_| {
+                "Atlas could not record the storage history schema version.".to_string()
+            })?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save the storage history schema.".to_string())?;
+    }
+
+    if current_version < 8 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch(MILESTONE_6_SCAN_RELIABILITY_SCHEMA)
+            .map_err(|error| format!("Atlas could not prepare scan progress tracking: {error}"))?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (8, unixepoch())",
+                [],
+            )
+            .map_err(|_| {
+                "Atlas could not record the scan reliability schema version.".to_string()
+            })?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save scan progress tracking.".to_string())?;
+    }
+
+    if current_version < 9 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch(SCALABLE_BROWSING_SCHEMA)
+            .map_err(|_| "Atlas could not add the large-folder browsing index.".to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (9, unixepoch())",
+                [],
+            )
+            .map_err(|_| "Atlas could not record the browsing index schema version.".to_string())?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save the browsing index schema.".to_string())?;
+    }
+
+    if current_version < 10 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch(INCREMENTAL_DIRECTORY_USAGE_SCHEMA)
+            .map_err(|error| {
+                format!("Atlas could not prepare incremental folder totals: {error}")
+            })?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (10, unixepoch())",
+                [],
+            )
+            .map_err(|_| "Atlas could not record incremental folder totals.".to_string())?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save incremental folder totals.".to_string())?;
+    }
+
+    if current_version < 11 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch("ALTER TABLE scan_runs ADD COLUMN dirty_scope_watermark INTEGER NOT NULL DEFAULT 0;")
+            .map_err(|error| format!("Atlas could not prepare scan dirty-scope tracking: {error}"))?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (11, unixepoch())",
+                [],
+            )
+            .map_err(|_| "Atlas could not record scan dirty-scope tracking.".to_string())?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save scan dirty-scope tracking.".to_string())?;
+    }
+
+    if current_version < 12 {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "Atlas could not update its local database.".to_string())?;
+        transaction
+            .execute_batch("ALTER TABLE scan_runs ADD COLUMN scope_path_key TEXT;")
+            .map_err(|_| "Atlas could not prepare scoped reconciliation tracking.".to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations (version, applied_at_unix) VALUES (12, unixepoch())",
+                [],
+            )
+            .map_err(|_| "Atlas could not record scoped reconciliation tracking.".to_string())?;
+        transaction
+            .commit()
+            .map_err(|_| "Atlas could not save scoped reconciliation tracking.".to_string())?;
+    }
+
     Ok(())
 }
 
@@ -373,7 +629,25 @@ mod tests {
                 row.get(0)
             })
             .expect("schema version is readable");
-        assert_eq!(version, 5);
+        assert_eq!(version, 12);
+
+        let dirty_watermark_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('scan_runs') WHERE name='dirty_scope_watermark'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("scan dirty-scope watermark is present");
+        assert_eq!(dirty_watermark_column, 1);
+
+        let scoped_reconciliation_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('scan_runs') WHERE name='scope_path_key'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("targeted reconciliation scope is present");
+        assert_eq!(scoped_reconciliation_column, 1);
 
         connection
             .execute(
@@ -390,6 +664,24 @@ mod tests {
             )
             .expect("root defaults can be read");
         assert_eq!(default_content_setting, 0);
+
+        let operation_schema: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('operation_plans','operations','operation_items','index_dirty_scopes','storage_snapshots','monitor_roots')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("Milestone 6 tables can be read");
+        assert_eq!(operation_schema, 6);
+
+        let operation_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('indexed_entries') WHERE name='last_operation_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("operation provenance column can be read");
+        assert_eq!(operation_column, 1);
     }
 
     #[test]

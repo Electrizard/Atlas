@@ -55,12 +55,29 @@ impl ChatMessage {
             tool_name: None,
         }
     }
+    pub fn assistant(content: &str) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+            tool_calls: None,
+            tool_name: None,
+        }
+    }
     pub fn tool(name: &str, content: Value) -> Self {
         Self {
             role: "tool".into(),
             content: serde_json::to_string(&content).unwrap_or_else(|_| "{}".into()),
             tool_calls: None,
             tool_name: Some(name.into()),
+        }
+    }
+
+    pub fn assistant_tool_calls(calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Some(calls),
+            tool_name: None,
         }
     }
 }

@@ -8,6 +8,7 @@ use crate::repository;
 pub fn identify(connection: &Connection, root_id: Option<i64>) -> rusqlite::Result<Value> {
     let mut statement = connection.prepare(
         "SELECT e.root_id,r.canonical_path,COALESCE(p.canonical_path,r.canonical_path),
+                COALESCE(p.entry_id,(SELECT re.entry_id FROM indexed_entries re WHERE re.root_id=e.root_id AND re.path_key=r.path_key AND re.entry_kind='directory' AND re.entry_state='present' LIMIT 1)),
                 p.name,e.name,e.extension,e.size_bytes
          FROM indexed_entries e JOIN selected_roots r ON r.root_id=e.root_id
          LEFT JOIN indexed_entries p ON p.root_id=e.root_id AND p.path_key=e.parent_path_key AND p.entry_kind='directory' AND p.entry_state='present'
@@ -22,34 +23,37 @@ pub fn identify(connection: &Connection, root_id: Option<i64>) -> rusqlite::Resu
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<String>>(4)?
                 .unwrap_or_else(|| "Project root".into()),
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<i64>>(7)?,
         ))
     })?;
-    let mut grouped: BTreeMap<(i64, String), (String, String, String, Vec<String>, u32, u64)> =
-        BTreeMap::new();
+    let mut grouped: BTreeMap<
+        (i64, String),
+        (String, Option<i64>, String, String, Vec<String>, u32, u64),
+    > = BTreeMap::new();
     let mut rows_seen = 0usize;
     for row in rows {
         rows_seen += 1;
-        let (id, root, directory, name, file, extension, size) = row?;
+        let (id, root, directory, directory_entry_id, name, file, extension, size) = row?;
         let candidate = grouped
             .entry((id, directory.clone()))
-            .or_insert_with(|| (root, directory, name, Vec::new(), 0, 0));
+            .or_insert_with(|| (root, directory_entry_id, directory, name, Vec::new(), 0, 0));
         if is_marker(&file, extension.as_deref()) {
-            candidate.3.push(file);
+            candidate.4.push(file);
         } else {
-            candidate.4 += 1;
-            candidate.5 = candidate.5.saturating_add(size.unwrap_or(0).max(0) as u64);
+            candidate.5 += 1;
+            candidate.6 = candidate.6.saturating_add(size.unwrap_or(0).max(0) as u64);
         }
     }
-    let mut candidates=grouped.into_iter().filter_map(|((root_id,_), (root_path,directory_path,name,mut markers,source_count,source_bytes))| {
+    let mut candidates=grouped.into_iter().filter_map(|((root_id,_), (root_path,directory_entry_id,directory_path,name,mut markers,source_count,source_bytes))| {
         markers.sort();
         if markers.is_empty() && source_count < 3 { return None; }
         let confidence=if markers.is_empty() { "possible" } else { "marker-supported" };
-        Some(json!({"rootId":root_id,"rootPath":root_path,"directoryPath":directory_path,"projectName":name,"markers":markers,"sourceFileCount":source_count,"indexedSourceBytes":source_bytes,"confidence":confidence}))
+        Some(json!({"rootId":root_id,"rootPath":root_path,"directoryEntryId":directory_entry_id,"directoryPath":directory_path,"projectName":name,"markers":markers,"sourceFileCount":source_count,"indexedSourceBytes":source_bytes,"confidence":confidence}))
     }).collect::<Vec<_>>();
     let truncated = rows_seen >= 1200 || candidates.len() > 40;
     candidates.truncate(40);

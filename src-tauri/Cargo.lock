@@ -93,6 +93,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "walkdir",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

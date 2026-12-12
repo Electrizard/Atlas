@@ -77,7 +77,7 @@ impl<'a> ToolRegistry<'a> {
             ),
             ollama::definition(
                 "find_exact_duplicates",
-                "Read only the latest completed exact duplicate analysis. This never starts analysis or reads file contents.",
+                "Inspect exact duplicates. Reuse fresh results or run a bounded read-only hash analysis over indexed files in active selected locations. Candidate file bytes are read for hashing, never modified.",
                 json!({}),
                 &[],
             ),
@@ -198,8 +198,18 @@ impl<'a> ToolRegistry<'a> {
             .map_err(|_| "Atlas could not read this directory page.".to_string())?;
         let truncated = entries.len() > 30;
         entries.truncate(30);
+        let root_path: String = self
+            .connection
+            .query_row(
+                "SELECT canonical_path FROM selected_roots WHERE root_id=?1 AND is_active=1",
+                [root_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| {
+                "Atlas could not validate this directory's selected location.".to_string()
+            })?;
         Ok(
-            json!({"rootId":root_id,"directoryEntryId":args.entry_id,"directoryPath":path,"entries":entries,"truncated":truncated,"coverageComplete":coverage.unwrap_or(0)!=0}),
+            json!({"rootId":root_id,"rootPath":root_path,"directoryEntryId":args.entry_id,"directoryPath":path,"entries":entries,"truncated":truncated,"coverageComplete":coverage.unwrap_or(0)!=0}),
         )
     }
 
@@ -228,8 +238,8 @@ impl<'a> ToolRegistry<'a> {
         for header in headers {
             let (group_id, size, savings, count) =
                 header.map_err(|_| "Atlas could not read a duplicate group.".to_string())?;
-            let mut members_stmt=self.connection.prepare("SELECT e.canonical_path,m.root_id,e.name FROM duplicate_result_members m JOIN indexed_entries e ON e.entry_id=m.entry_id WHERE m.group_id=?1 ORDER BY m.root_id,m.path_key LIMIT 10").map_err(|_| "Atlas could not read duplicate members.".to_string())?;
-            let members=members_stmt.query_map([group_id],|r|Ok(json!({"path":r.get::<_,String>(0)?,"rootId":r.get::<_,i64>(1)?,"name":r.get::<_,String>(2)?}))).map_err(|_| "Atlas could not read duplicate members.".to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| "Atlas could not read duplicate members.".to_string())?;
+            let mut members_stmt=self.connection.prepare("SELECT e.entry_id,e.canonical_path,m.root_id,r.canonical_path,e.name FROM duplicate_result_members m JOIN indexed_entries e ON e.entry_id=m.entry_id JOIN selected_roots r ON r.root_id=m.root_id WHERE m.group_id=?1 AND r.is_active=1 ORDER BY m.root_id,m.path_key LIMIT 10").map_err(|_| "Atlas could not read duplicate members.".to_string())?;
+            let members=members_stmt.query_map([group_id],|r|Ok(json!({"entryId":r.get::<_,i64>(0)?,"path":r.get::<_,String>(1)?,"rootId":r.get::<_,i64>(2)?,"rootPath":r.get::<_,String>(3)?,"name":r.get::<_,String>(4)?}))).map_err(|_| "Atlas could not read duplicate members.".to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| "Atlas could not read duplicate members.".to_string())?;
             groups_out.push(json!({"groupId":group_id,"sizeBytes":size,"potentialSavingsBytes":savings,"memberCount":count,"members":members}));
         }
         Ok(

@@ -23,6 +23,7 @@ pub struct RootExclusion {
 #[serde(rename_all = "camelCase")]
 pub struct RootScanStatus {
     pub scan_id: i64,
+    pub scan_kind: String,
     pub state: String,
     pub started_at_unix: i64,
     pub finished_at_unix: Option<i64>,
@@ -33,11 +34,15 @@ pub struct RootScanStatus {
     pub entries_unchanged: u64,
     pub entries_missing: u64,
     pub entries_skipped: u64,
+    pub directories_discovered: u64,
+    pub access_errors: u64,
+    pub phase: String,
+    pub progress_updated_at_unix: Option<i64>,
     pub coverage_complete: bool,
     pub error_summary: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryMetadata {
     pub entry_kind: EntryKind,
     pub canonical_path: String,
@@ -189,9 +194,11 @@ impl ScanOutcome {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanProgress {
+    pub directories_discovered: u64,
     pub directories_visited: u64,
     pub files_visited: u64,
     pub entries_skipped: u64,
+    pub access_errors: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -204,6 +211,8 @@ pub struct DirectoryChild {
     pub relative_path: String,
     pub extension: Option<String>,
     pub size_bytes: Option<i64>,
+    pub aggregate_size_bytes: Option<i64>,
+    pub aggregate_file_count: Option<i64>,
     pub modified_at_ns: Option<i64>,
 }
 
@@ -213,6 +222,7 @@ pub struct DashboardSnapshot {
     pub indexed_bytes: i64,
     pub file_count: i64,
     pub directory_count: i64,
+    pub aggregate_state: String,
     pub largest_file: Option<SearchResult>,
     pub roots: Vec<SelectedRoot>,
     pub coverage: Vec<SearchCoverage>,
@@ -222,6 +232,7 @@ pub struct DashboardSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct TreemapItem {
     pub key: String,
+    pub entry_id: Option<i64>,
     pub name: String,
     pub item_kind: String,
     pub category: String,
@@ -237,6 +248,8 @@ pub struct TreemapSummary {
     pub directory_path: String,
     pub total_bytes: i64,
     pub file_count: i64,
+    pub aggregate_state: String,
+    pub coverage_complete: bool,
     pub items: Vec<TreemapItem>,
 }
 
@@ -244,6 +257,7 @@ pub struct TreemapSummary {
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryPage {
     pub results: Vec<DirectoryChild>,
+    pub aggregate_state: String,
     pub next_name: Option<String>,
     pub next_entry_id: Option<i64>,
     pub has_more: bool,
@@ -268,6 +282,7 @@ pub struct IntelligenceDirectory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntelligenceDirectoryPage {
+    pub aggregate_state: String,
     pub results: Vec<IntelligenceDirectory>,
     pub next_size_bytes: Option<i64>,
     pub next_root_id: Option<i64>,
@@ -342,6 +357,9 @@ pub fn remove_selected_root(
     connection: &rusqlite::Connection,
     root_id: i64,
 ) -> rusqlite::Result<bool> {
+    if root_has_active_work(connection, root_id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let removed = connection.execute("DELETE FROM selected_roots WHERE root_id = ?1", [root_id])?;
     Ok(removed == 1)
 }
@@ -352,6 +370,9 @@ pub fn add_exclusion(
     canonical_path: &str,
     path_key: &str,
 ) -> rusqlite::Result<i64> {
+    if root_has_active_work(connection, root_id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     connection.execute(
         "INSERT INTO root_exclusions (root_id, canonical_path, path_key) VALUES (?1, ?2, ?3)",
         params![root_id, canonical_path, path_key],
@@ -379,32 +400,70 @@ pub fn latest_scan_status(
     connection: &rusqlite::Connection,
     root_id: i64,
 ) -> rusqlite::Result<Option<RootScanStatus>> {
-    connection
-        .query_row(
-            "SELECT scan_id, state, started_at_unix, finished_at_unix, directories_visited, files_visited,
-                entries_added, entries_modified, entries_unchanged, entries_missing, entries_skipped,
-                coverage_complete, error_summary
-             FROM scan_runs WHERE root_id = ?1 ORDER BY scan_id DESC LIMIT 1",
-            [root_id],
-            |row| {
-                Ok(RootScanStatus {
-                    scan_id: row.get(0)?,
-                    state: row.get(1)?,
-                    started_at_unix: row.get(2)?,
-                    finished_at_unix: row.get(3)?,
-                    directories_visited: row.get(4)?,
-                    files_visited: row.get(5)?,
-                    entries_added: row.get(6)?,
-                    entries_modified: row.get(7)?,
-                    entries_unchanged: row.get(8)?,
-                    entries_missing: row.get(9)?,
-                    entries_skipped: row.get(10)?,
-                    coverage_complete: row.get::<_, i64>(11)? != 0,
-                    error_summary: row.get(12)?,
-                })
-            },
-        )
-        .optional()
+    connection.query_row(
+        "SELECT scan_id, scan_kind, state, started_at_unix, finished_at_unix, directories_visited, files_visited,
+            entries_added, entries_modified, entries_unchanged, entries_missing, entries_skipped,
+            directories_discovered, access_errors, phase, progress_updated_at_unix,
+            coverage_complete, error_summary
+         FROM scan_runs WHERE root_id = ?1 ORDER BY scan_id DESC LIMIT 1",
+        [root_id],
+        scan_status_from_row,
+    ).optional()
+}
+
+pub fn scan_status_by_id(
+    connection: &rusqlite::Connection,
+    scan_id: i64,
+) -> rusqlite::Result<Option<RootScanStatus>> {
+    connection.query_row(
+        "SELECT scan_id, scan_kind, state, started_at_unix, finished_at_unix, directories_visited, files_visited,
+            entries_added, entries_modified, entries_unchanged, entries_missing, entries_skipped,
+            directories_discovered, access_errors, phase, progress_updated_at_unix,
+            coverage_complete, error_summary
+         FROM scan_runs WHERE scan_id = ?1",
+        [scan_id],
+        scan_status_from_row,
+    ).optional()
+}
+
+fn scan_status_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RootScanStatus> {
+    Ok(RootScanStatus {
+        scan_id: row.get(0)?,
+        scan_kind: row.get(1)?,
+        state: row.get(2)?,
+        started_at_unix: row.get(3)?,
+        finished_at_unix: row.get(4)?,
+        directories_visited: row.get(5)?,
+        files_visited: row.get(6)?,
+        entries_added: row.get(7)?,
+        entries_modified: row.get(8)?,
+        entries_unchanged: row.get(9)?,
+        entries_missing: row.get(10)?,
+        entries_skipped: row.get(11)?,
+        directories_discovered: row.get(12)?,
+        access_errors: row.get(13)?,
+        phase: row.get(14)?,
+        progress_updated_at_unix: row.get(15)?,
+        coverage_complete: row.get::<_, i64>(16)? != 0,
+        error_summary: row.get(17)?,
+    })
+}
+
+pub fn scan_progress_by_id(
+    connection: &rusqlite::Connection,
+    scan_id: i64,
+) -> rusqlite::Result<ScanProgress> {
+    connection.query_row(
+        "SELECT directories_discovered,directories_visited,files_visited,entries_skipped,access_errors FROM scan_runs WHERE scan_id=?1",
+        [scan_id],
+        |row| Ok(ScanProgress {
+            directories_discovered: row.get(0)?,
+            directories_visited: row.get(1)?,
+            files_visited: row.get(2)?,
+            entries_skipped: row.get(3)?,
+            access_errors: row.get(4)?,
+        }),
+    )
 }
 
 pub fn remove_exclusion(
@@ -412,6 +471,9 @@ pub fn remove_exclusion(
     root_id: i64,
     exclusion_id: i64,
 ) -> rusqlite::Result<bool> {
+    if root_has_active_work(connection, root_id)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let removed = connection.execute(
         "DELETE FROM root_exclusions WHERE root_id = ?1 AND exclusion_id = ?2",
         params![root_id, exclusion_id],
@@ -419,11 +481,46 @@ pub fn remove_exclusion(
     Ok(removed == 1)
 }
 
+fn root_has_active_work(connection: &rusqlite::Connection, root_id: i64) -> rusqlite::Result<bool> {
+    connection.query_row("SELECT EXISTS(SELECT 1 FROM scan_runs WHERE root_id=?1 AND state='running') OR EXISTS(SELECT 1 FROM operations o JOIN operation_items i ON i.operation_id=o.operation_id WHERE i.root_id=?1 AND o.state='running')",[root_id],|r|r.get(0))
+}
+
 pub fn begin_scan(connection: &mut rusqlite::Connection, root_id: i64) -> rusqlite::Result<i64> {
+    begin_scan_kind(connection, root_id, "full", None)
+}
+
+pub fn begin_targeted_scan(
+    connection: &mut rusqlite::Connection,
+    root_id: i64,
+    scope_path_key: &str,
+) -> rusqlite::Result<i64> {
+    begin_scan_kind(connection, root_id, "targeted", Some(scope_path_key))
+}
+
+fn begin_scan_kind(
+    connection: &mut rusqlite::Connection,
+    root_id: i64,
+    scan_kind: &str,
+    scope_path_key: Option<&str>,
+) -> rusqlite::Result<i64> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute(
-        "INSERT INTO scan_runs (root_id, state) SELECT root_id, 'running' FROM selected_roots WHERE root_id = ?1 AND is_active = 1",
+    let aggregate_baseline_ready: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directory_usage_state WHERE root_id=?1 AND (state='ready' OR baseline_valid=1))",
         [root_id],
+        |row| row.get(0),
+    )?;
+    let operation_active:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM operations o JOIN operation_items i ON i.operation_id=o.operation_id WHERE i.root_id=?1 AND o.state='running')",[root_id],|r|r.get(0))?;
+    if operation_active {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let dirty_scope_watermark: i64 = transaction.query_row(
+        "SELECT COALESCE(MAX(dirty_scope_id),0) FROM index_dirty_scopes WHERE root_id=?1 AND state='dirty'",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO scan_runs (root_id, state, scan_kind, phase, progress_updated_at_unix, aggregate_baseline_ready, dirty_scope_watermark, scope_path_key) SELECT root_id, 'running', ?2, 'enumerating', unixepoch(), ?3, ?4, ?5 FROM selected_roots WHERE root_id = ?1 AND is_active = 1",
+        params![root_id, scan_kind, aggregate_baseline_ready, dirty_scope_watermark, scope_path_key],
     )?;
     if transaction.changes() == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -438,16 +535,131 @@ pub fn begin_scan(connection: &mut rusqlite::Connection, root_id: i64) -> rusqli
     Ok(scan_id)
 }
 
+/// Completes a bounded watcher refresh over one verified directory subtree. It records a partial
+/// scan boundary and reconciles unseen entries only inside the traversed scope.
+pub fn finish_targeted_refresh(
+    connection: &mut rusqlite::Connection,
+    scan_id: i64,
+    scope_path_key: &str,
+    progress: ScanProgress,
+) -> rusqlite::Result<u64> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (root_id, mut aggregate_ready): (i64, bool) = transaction.query_row(
+        "SELECT root_id,aggregate_baseline_ready=1 FROM scan_runs WHERE scan_id=?1 AND state='running'",
+        [scan_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if aggregate_ready
+        && !apply_missing_file_deltas(&transaction, root_id, scan_id, Some(scope_path_key))?
+    {
+        aggregate_ready = false;
+        transaction.execute(
+            "UPDATE scan_runs SET aggregate_baseline_ready=0 WHERE scan_id=?1",
+            [scan_id],
+        )?;
+    }
+    let missing=transaction.execute("UPDATE indexed_entries SET entry_state='missing',updated_at_unix=unixepoch() WHERE root_id=?1 AND entry_state='present' AND (path_key=?2 OR substr(path_key,1,length(?2)+1)=?2||'\\') AND last_seen_scan_id<>?3 AND NOT EXISTS(SELECT 1 FROM root_exclusions x WHERE x.root_id=indexed_entries.root_id AND (indexed_entries.path_key=x.path_key OR substr(indexed_entries.path_key,1,length(x.path_key)+1)=x.path_key||'\\'))",params![root_id,scope_path_key,scan_id])? as u64;
+    transaction.execute("UPDATE scan_runs SET state='partial',finished_at_unix=unixepoch(),coverage_complete=0,directories_discovered=?1,directories_visited=?2,files_visited=?3,entries_skipped=?4,access_errors=?5,entries_missing=?6,phase='complete',progress_updated_at_unix=unixepoch(),error_summary='Targeted filesystem change reconciliation; selected-root coverage remains partial.' WHERE scan_id=?7 AND state='running'",params![progress.directories_discovered,progress.directories_visited,progress.files_visited,progress.entries_skipped,progress.access_errors,missing,scan_id])?;
+    if aggregate_ready {
+        cleanup_scan_directory_usage_paths(&transaction, root_id, scan_id)?;
+        transaction.execute(
+            "UPDATE directory_usage_state SET state='ready',source_scan_id=?2,baseline_valid=1,updated_at_unix=unixepoch() WHERE root_id=?1",
+            params![root_id, scan_id],
+        )?;
+    } else {
+        transaction.execute("UPDATE directory_usage_state SET state='dirty',source_scan_id=NULL,baseline_valid=0,updated_at_unix=unixepoch() WHERE root_id=?1",[root_id])?;
+    }
+    transaction.commit()?;
+    Ok(missing)
+}
+
 pub fn upsert_entries(
     connection: &mut rusqlite::Connection,
     scan_id: i64,
     entries: &[EntryMetadata],
 ) -> rusqlite::Result<UpsertCounts> {
+    upsert_entries_inner(connection, scan_id, entries, None)?.ok_or(rusqlite::Error::InvalidQuery)
+}
+
+pub fn upsert_entries_cancellable(
+    connection: &mut rusqlite::Connection,
+    scan_id: i64,
+    entries: &[EntryMetadata],
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> rusqlite::Result<Option<UpsertCounts>> {
+    upsert_entries_inner(connection, scan_id, entries, Some(cancelled))
+}
+
+fn upsert_entries_inner(
+    connection: &mut rusqlite::Connection,
+    scan_id: i64,
+    entries: &[EntryMetadata],
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> rusqlite::Result<Option<UpsertCounts>> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let root_id = running_scan_root(&transaction, scan_id)?;
     let mut counts = UpsertCounts::default();
+    let mut aggregate_incremental: bool = transaction.query_row(
+        "SELECT aggregate_baseline_ready=1 FROM scan_runs WHERE scan_id=?1 AND state='running'",
+        [scan_id],
+        |row| row.get(0),
+    )?;
     for entry in entries {
-        let change = upsert_one(&transaction, scan_id, root_id, entry)?;
+        if cancelled.is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire)) {
+            return Ok(None);
+        }
+        let (change, previous) = upsert_one(&transaction, scan_id, root_id, entry)?;
+        if aggregate_incremental {
+            if let Some((old, old_state)) = previous.as_ref() {
+                if old_state == "present"
+                    && old.entry_kind == EntryKind::Directory
+                    && entry.entry_kind == EntryKind::Directory
+                    && old.path_key != entry.path_key
+                {
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO scan_directory_usage_path_changes(scan_id,root_id,old_path_key) VALUES(?1,?2,?3)",
+                        params![scan_id, root_id, old.path_key],
+                    )?;
+                }
+                if old.entry_kind != entry.entry_kind {
+                    aggregate_incremental = false;
+                    transaction.execute(
+                        "UPDATE scan_runs SET aggregate_baseline_ready=0 WHERE scan_id=?1",
+                        [scan_id],
+                    )?;
+                }
+            }
+            let old_file = previous.as_ref().and_then(|(old, state)| {
+                if state == "present" && old.entry_kind == EntryKind::File {
+                    old.parent_path_key
+                        .as_deref()
+                        .map(|parent| (root_id, parent, old.size_bytes.unwrap_or(0)))
+                } else {
+                    None
+                }
+            });
+            let new_file = if entry.entry_kind == EntryKind::File {
+                entry
+                    .parent_path_key
+                    .as_deref()
+                    .map(|parent| (root_id, parent, entry.size_bytes.unwrap_or(0)))
+            } else {
+                None
+            };
+            if !apply_file_aggregate_change(&transaction, old_file, new_file)? {
+                aggregate_incremental = false;
+                transaction.execute(
+                    "UPDATE scan_runs SET aggregate_baseline_ready=0 WHERE scan_id=?1",
+                    [scan_id],
+                )?;
+            }
+            if entry.entry_kind == EntryKind::Directory {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO directory_usage(root_id,path_key,total_bytes,file_count) VALUES(?1,?2,0,0)",
+                    params![root_id, entry.path_key],
+                )?;
+            }
+        }
         counts.record(change);
     }
     transaction.execute(
@@ -458,7 +670,7 @@ pub fn upsert_entries(
         params![counts.added, counts.modified, counts.unchanged, scan_id],
     )?;
     transaction.commit()?;
-    Ok(counts)
+    Ok(Some(counts))
 }
 
 pub fn update_scan_progress(
@@ -467,12 +679,15 @@ pub fn update_scan_progress(
     progress: ScanProgress,
 ) -> rusqlite::Result<bool> {
     let changed = connection.execute(
-        "UPDATE scan_runs SET directories_visited = ?1, files_visited = ?2, entries_skipped = ?3
-         WHERE scan_id = ?4 AND state = 'running'",
+        "UPDATE scan_runs SET directories_discovered=?1,directories_visited=?2,files_visited=?3,
+            entries_skipped=?4,access_errors=?5,phase='enumerating',progress_updated_at_unix=unixepoch()
+         WHERE scan_id = ?6 AND state = 'running'",
         params![
+            progress.directories_discovered,
             progress.directories_visited,
             progress.files_visited,
             progress.entries_skipped,
+            progress.access_errors,
             scan_id
         ],
     )?;
@@ -490,7 +705,33 @@ pub fn finish_scan(
 ) -> rusqlite::Result<u64> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let root_id = running_scan_root(&transaction, scan_id)?;
+    let mut aggregate_ready: bool = transaction.query_row(
+        "SELECT aggregate_baseline_ready=1 FROM scan_runs WHERE scan_id=?1",
+        [scan_id],
+        |row| row.get(0),
+    )?;
+    if outcome != ScanOutcome::Complete && aggregate_ready {
+        let directory_path_changed: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scan_directory_usage_path_changes WHERE scan_id=?1)",
+            [scan_id],
+            |row| row.get(0),
+        )?;
+        if directory_path_changed {
+            aggregate_ready = false;
+            transaction.execute(
+                "UPDATE scan_runs SET aggregate_baseline_ready=0 WHERE scan_id=?1",
+                [scan_id],
+            )?;
+        }
+    }
     let (missing, coverage_complete) = if outcome == ScanOutcome::Complete {
+        if aggregate_ready && !apply_missing_file_deltas(&transaction, root_id, scan_id, None)? {
+            aggregate_ready = false;
+            transaction.execute(
+                "UPDATE scan_runs SET aggregate_baseline_ready=0 WHERE scan_id=?1",
+                [scan_id],
+            )?;
+        }
         let missing = transaction.execute(
             "UPDATE indexed_entries SET entry_state = 'missing', updated_at_unix = unixepoch()
              WHERE root_id = ?1 AND entry_state = 'present' AND last_seen_scan_id <> ?2",
@@ -501,8 +742,21 @@ pub fn finish_scan(
         (0, false)
     };
 
-    if coverage_complete {
-        rebuild_directory_usage(&transaction, root_id, Some(scan_id))?;
+    if coverage_complete && aggregate_ready {
+        cleanup_scan_directory_usage_paths(&transaction, root_id, scan_id)?;
+        transaction.execute(
+            "UPDATE directory_usage_state SET state='ready',source_scan_id=?2,baseline_valid=1,updated_at_unix=unixepoch() WHERE root_id=?1",
+            params![root_id, scan_id],
+        )?;
+    } else if coverage_complete {
+        transaction.execute(
+            "UPDATE directory_usage_state SET state='dirty',source_scan_id=NULL,baseline_valid=?2,updated_at_unix=unixepoch() WHERE root_id=?1",
+            params![root_id, aggregate_ready],
+        )?;
+        transaction.execute(
+            "DELETE FROM scan_directory_usage_path_changes WHERE scan_id=?1 AND root_id=?2",
+            params![scan_id, root_id],
+        )?;
     } else {
         transaction.execute(
             "INSERT INTO directory_usage_state(root_id,state,source_scan_id) VALUES(?1,'dirty',NULL)
@@ -513,17 +767,21 @@ pub fn finish_scan(
 
     transaction.execute(
         "UPDATE scan_runs SET state = ?1, finished_at_unix = unixepoch(),
-            directories_visited = ?2, files_visited = ?3, entries_skipped = ?4,
-            entries_missing = ?5, coverage_complete = ?6, error_summary = ?7
-         WHERE scan_id = ?8 AND state = 'running'",
+            directories_discovered=?2,directories_visited = ?3, files_visited = ?4,
+            entries_skipped = ?5,access_errors=?6,entries_missing = ?7,
+            coverage_complete = ?8, error_summary = ?9,phase=?10,progress_updated_at_unix=unixepoch()
+         WHERE scan_id = ?11 AND state = 'running'",
         params![
             outcome.as_str(),
+            progress.directories_discovered,
             progress.directories_visited,
             progress.files_visited,
             progress.entries_skipped,
+            progress.access_errors,
             missing,
             coverage_complete,
             error_summary,
+            if outcome == ScanOutcome::Failed { "failed" } else { "complete" },
             scan_id
         ],
     )?;
@@ -554,10 +812,390 @@ fn rebuild_directory_usage(
          WHERE d.root_id=?1 AND d.entry_state='present' AND d.entry_kind='directory'",
         params![root_id],
     )?;
+    // The selected root is a browseable directory even when a synthetic/legacy index omitted
+    // its own indexed_entries row. Keep a root aggregate so Overview and Explorer share it.
     transaction.execute(
-            "INSERT INTO directory_usage_state(root_id,state,source_scan_id) VALUES(?1,'ready',?2)
-         ON CONFLICT(root_id) DO UPDATE SET state='ready',source_scan_id=excluded.source_scan_id,updated_at_unix=unixepoch()",
+        "INSERT OR IGNORE INTO directory_usage(root_id,path_key,total_bytes,file_count)
+         SELECT r.root_id,r.path_key,
+           COALESCE(SUM(CASE WHEN e.entry_kind='file' THEN COALESCE(e.size_bytes,0) ELSE 0 END),0),
+           COALESCE(SUM(e.entry_kind='file'),0)
+         FROM selected_roots r LEFT JOIN indexed_entries e
+           ON e.root_id=r.root_id AND e.entry_state='present'
+         WHERE r.root_id=?1 GROUP BY r.root_id,r.path_key",
+        [root_id],
+    )?;
+    transaction.execute(
+            "INSERT INTO directory_usage_state(root_id,state,source_scan_id,baseline_valid) VALUES(?1,'ready',?2,1)
+         ON CONFLICT(root_id) DO UPDATE SET state='ready',source_scan_id=excluded.source_scan_id,baseline_valid=1,updated_at_unix=unixepoch()",
         params![root_id, scan_id],
+    )?;
+    Ok(())
+}
+
+fn apply_parent_aggregate_delta(
+    transaction: &Transaction<'_>,
+    root_id: i64,
+    parent_path_key: &str,
+    bytes_delta: i64,
+    files_delta: i64,
+) -> rusqlite::Result<bool> {
+    let root_key: String = transaction.query_row(
+        "SELECT path_key FROM selected_roots WHERE root_id=?1",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    let root_base = root_key.trim_end_matches('\\');
+    if parent_path_key != root_key && !parent_path_key.starts_with(&format!("{root_base}\\")) {
+        return Ok(false);
+    }
+    let mut keys = Vec::new();
+    if parent_path_key == root_key {
+        keys.push(root_key.clone());
+    } else {
+        let suffix = parent_path_key[root_base.len()..].trim_matches('\\');
+        let mut current = root_base.to_string();
+        for component in suffix.split('\\').filter(|part| !part.is_empty()) {
+            current.push('\\');
+            current.push_str(component);
+            keys.push(current.clone());
+        }
+        if !keys.iter().any(|key| key == &root_key) {
+            keys.push(root_key.clone());
+        }
+    }
+    let mut current_totals = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let totals: Option<(i64, i64)> = transaction
+            .query_row(
+                "SELECT total_bytes,file_count FROM directory_usage WHERE root_id=?1 AND path_key=?2",
+                params![root_id, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((bytes, files)) = totals else {
+            return Ok(false);
+        };
+        if bytes.checked_add(bytes_delta).is_none_or(|value| value < 0)
+            || files.checked_add(files_delta).is_none_or(|value| value < 0)
+        {
+            return Ok(false);
+        }
+        current_totals.push(key.clone());
+    }
+    for key in current_totals {
+        transaction.execute(
+            "UPDATE directory_usage SET total_bytes=total_bytes+?3,file_count=file_count+?4 WHERE root_id=?1 AND path_key=?2",
+            params![root_id, key, bytes_delta, files_delta],
+        )?;
+    }
+    Ok(true)
+}
+
+fn apply_file_aggregate_change(
+    transaction: &Transaction<'_>,
+    old: Option<(i64, &str, i64)>,
+    new: Option<(i64, &str, i64)>,
+) -> rusqlite::Result<bool> {
+    match (old, new) {
+        (None, None) => Ok(true),
+        (Some((old_root, old_parent, old_bytes)), Some((new_root, new_parent, new_bytes)))
+            if old_root == new_root && old_parent == new_parent =>
+        {
+            apply_parent_aggregate_delta(
+                transaction,
+                old_root,
+                old_parent,
+                new_bytes - old_bytes,
+                0,
+            )
+        }
+        (old, new) => {
+            if let Some((root_id, parent, bytes)) = old
+                && !apply_parent_aggregate_delta(transaction, root_id, parent, -bytes, -1)?
+            {
+                return Ok(false);
+            }
+            if let Some((root_id, parent, bytes)) = new
+                && !apply_parent_aggregate_delta(transaction, root_id, parent, bytes, 1)?
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) fn reconcile_operation_aggregate_change(
+    transaction: &Transaction<'_>,
+    old_root_id: i64,
+    old: &EntryMetadata,
+    new: Option<(i64, &EntryMetadata)>,
+) -> rusqlite::Result<bool> {
+    let old_ready: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directory_usage_state WHERE root_id=?1 AND (state='ready' OR baseline_valid=1))",
+        [old_root_id],
+        |row| row.get(0),
+    )?;
+    if !old_ready {
+        return Ok(false);
+    }
+    let new_root_id = new.map(|(root_id, _)| root_id);
+    if let Some(new_root_id) = new_root_id {
+        let new_ready: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM directory_usage_state WHERE root_id=?1 AND (state='ready' OR baseline_valid=1))",
+            [new_root_id],
+            |row| row.get(0),
+        )?;
+        if !new_ready {
+            return Ok(false);
+        }
+    }
+    if old.entry_kind == EntryKind::File
+        || new.is_some_and(|(_, metadata)| metadata.entry_kind == EntryKind::File)
+    {
+        let old_file = if old.entry_kind == EntryKind::File {
+            old.parent_path_key
+                .as_deref()
+                .map(|parent| (old_root_id, parent, old.size_bytes.unwrap_or(0)))
+        } else {
+            None
+        };
+        let new_file = new.and_then(|(root_id, metadata)| {
+            (metadata.entry_kind == EntryKind::File)
+                .then(|| {
+                    metadata
+                        .parent_path_key
+                        .as_deref()
+                        .map(|parent| (root_id, parent, metadata.size_bytes.unwrap_or(0)))
+                })
+                .flatten()
+        });
+        return apply_file_aggregate_change(transaction, old_file, new_file);
+    }
+    if old.entry_kind != EntryKind::Directory {
+        return Ok(false);
+    }
+    let Some(old_parent) = old.parent_path_key.as_deref() else {
+        return Ok(false);
+    };
+    let old_totals: Option<(i64, i64)> = transaction
+        .query_row(
+            "SELECT total_bytes,file_count FROM directory_usage WHERE root_id=?1 AND path_key=?2",
+            params![old_root_id, old.path_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((bytes, files)) = old_totals else {
+        return Ok(false);
+    };
+    if !apply_parent_aggregate_delta(transaction, old_root_id, old_parent, -bytes, -files)? {
+        return Ok(false);
+    }
+    let Some((new_root_id, metadata)) = new else {
+        transaction.execute(
+            "DELETE FROM directory_usage WHERE root_id=?1 AND (path_key=?2 OR substr(path_key,1,length(?2)+1)=?2||'\\')",
+            params![old_root_id, old.path_key],
+        )?;
+        return Ok(true);
+    };
+    if metadata.entry_kind != EntryKind::Directory {
+        return Ok(false);
+    }
+    let Some(new_parent) = metadata.parent_path_key.as_deref() else {
+        return Ok(false);
+    };
+    let mut rows = transaction
+        .prepare(
+            "SELECT path_key,total_bytes,file_count FROM directory_usage WHERE root_id=?1 AND (path_key=?2 OR substr(path_key,1,length(?2)+1)=?2||'\\') ORDER BY length(path_key)",
+        )?
+        .query_map(params![old_root_id, old.path_key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    if !apply_parent_aggregate_delta(transaction, new_root_id, new_parent, bytes, files)? {
+        return Ok(false);
+    }
+    transaction.execute(
+        "DELETE FROM directory_usage WHERE root_id=?1 AND (path_key=?2 OR substr(path_key,1,length(?2)+1)=?2||'\\')",
+        params![old_root_id, old.path_key],
+    )?;
+    for (old_path, total_bytes, file_count) in rows.drain(..) {
+        let Some(suffix) = old_path.strip_prefix(&old.path_key) else {
+            return Ok(false);
+        };
+        transaction.execute(
+            "INSERT INTO directory_usage(root_id,path_key,total_bytes,file_count) VALUES(?1,?2,?3,?4)",
+            params![new_root_id, format!("{}{suffix}", metadata.path_key), total_bytes, file_count],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Rebuilds cache rows only inside a known, already-cached directory and adjusts its ancestors
+/// by the subtree delta. It must not be used to infer a baseline when the subtree row is absent.
+pub fn rebuild_directory_usage_subtree(
+    connection: &mut rusqlite::Connection,
+    root_id: i64,
+    path_key: &str,
+) -> rusqlite::Result<bool> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let root_key: String = transaction.query_row(
+        "SELECT path_key FROM selected_roots WHERE root_id=?1",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    let old_totals: Option<(i64, i64)> = transaction
+        .query_row(
+            "SELECT total_bytes,file_count FROM directory_usage WHERE root_id=?1 AND path_key=?2",
+            params![root_id, path_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((old_bytes, old_files)) = old_totals else {
+        return Ok(false);
+    };
+    let relative_prefix: Option<String> = if path_key == root_key {
+        Some(String::new())
+    } else {
+        transaction
+            .query_row(
+                "SELECT relative_path FROM indexed_entries WHERE root_id=?1 AND path_key=?2 AND entry_kind='directory' LIMIT 1",
+                params![root_id, path_key],
+                |row| row.get(0),
+            )
+            .optional()?
+    };
+    let Some(relative_prefix) = relative_prefix else {
+        return Ok(false);
+    };
+    let relative_lower = format!("{relative_prefix}\\");
+    let relative_upper = format!("{relative_prefix}\\{}", char::MAX);
+    let (new_bytes, new_files): (i64, i64) = transaction.query_row(
+        "SELECT COALESCE(SUM(size_bytes),0),COUNT(*) FROM indexed_entries
+         WHERE root_id=?1 AND entry_state='present' AND entry_kind='file'
+           AND (?3='' OR (relative_path>=?4 AND relative_path<?5))",
+        params![
+            root_id,
+            path_key,
+            relative_prefix,
+            relative_lower,
+            relative_upper
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    transaction.execute(
+        "DELETE FROM directory_usage WHERE root_id=?1 AND (path_key=?2 OR substr(path_key,1,length(?2)+1)=?2||'\\')",
+        params![root_id, path_key],
+    )?;
+    transaction.execute(
+        "WITH RECURSIVE ancestors(path_key,size_bytes) AS (
+           SELECT e.parent_path_key,COALESCE(e.size_bytes,0) FROM indexed_entries e
+           WHERE e.root_id=?1 AND e.entry_state='present' AND e.entry_kind='file'
+             AND e.parent_path_key IS NOT NULL
+             AND (?3='' OR (e.relative_path>=?4 AND e.relative_path<?5))
+           UNION ALL
+           SELECT d.parent_path_key,a.size_bytes FROM ancestors a JOIN indexed_entries d
+             ON d.root_id=?1 AND d.path_key=a.path_key
+           WHERE d.entry_state='present' AND d.entry_kind='directory'
+             AND (d.path_key=?2 OR substr(d.path_key,1,length(?2)+1)=?2||'\\')
+         ), totals AS (
+           SELECT path_key,SUM(size_bytes) total_bytes,COUNT(*) file_count FROM ancestors
+           WHERE path_key=?2 OR substr(path_key,1,length(?2)+1)=?2||'\\' GROUP BY path_key
+         )
+         INSERT INTO directory_usage(root_id,path_key,total_bytes,file_count)
+         SELECT d.root_id,d.path_key,COALESCE(t.total_bytes,0),COALESCE(t.file_count,0)
+         FROM indexed_entries d LEFT JOIN totals t ON t.path_key=d.path_key
+         WHERE d.root_id=?1 AND d.entry_state='present' AND d.entry_kind='directory'
+           AND (d.path_key=?2 OR (?3<>'' AND d.relative_path>=?4 AND d.relative_path<?5))",
+        params![
+            root_id,
+            path_key,
+            relative_prefix,
+            relative_lower,
+            relative_upper
+        ],
+    )?;
+    if path_key == root_key {
+        transaction.execute(
+            "INSERT OR REPLACE INTO directory_usage(root_id,path_key,total_bytes,file_count) VALUES(?1,?2,?3,?4)",
+            params![root_id, root_key, new_bytes, new_files],
+        )?;
+    } else {
+        let parent_key = path_key
+            .rsplit_once('\\')
+            .map(|(parent, _)| parent)
+            .unwrap_or(&root_key);
+        if !apply_parent_aggregate_delta(
+            &transaction,
+            root_id,
+            parent_key,
+            new_bytes - old_bytes,
+            new_files - old_files,
+        )? {
+            return Ok(false);
+        }
+    }
+    transaction.commit()?;
+    Ok(true)
+}
+
+fn apply_missing_file_deltas(
+    transaction: &Transaction<'_>,
+    root_id: i64,
+    scan_id: i64,
+    scope_path_key: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let mut statement = transaction.prepare(
+        "SELECT parent_path_key,COALESCE(SUM(size_bytes),0),COUNT(*) FROM indexed_entries
+         WHERE root_id=?1 AND entry_state='present' AND entry_kind='file' AND last_seen_scan_id<>?2
+           AND (?3 IS NULL OR path_key=?3 OR substr(path_key,1,length(?3)+1)=?3||'\\')
+         GROUP BY parent_path_key",
+    )?;
+    let deltas = statement
+        .query_map(params![root_id, scan_id, scope_path_key], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for (parent, bytes, files) in deltas {
+        let Some(parent) = parent else {
+            return Ok(false);
+        };
+        if !apply_parent_aggregate_delta(transaction, root_id, &parent, -bytes, -files)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn cleanup_scan_directory_usage_paths(
+    transaction: &Transaction<'_>,
+    root_id: i64,
+    scan_id: i64,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "DELETE FROM directory_usage WHERE root_id=?1 AND path_key IN (
+            SELECT path_key FROM indexed_entries WHERE root_id=?1 AND entry_kind='directory'
+              AND entry_state='missing' AND last_seen_scan_id<>?2
+         )",
+        params![root_id, scan_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM directory_usage WHERE root_id=?1 AND path_key IN (
+            SELECT old_path_key FROM scan_directory_usage_path_changes WHERE root_id=?1 AND scan_id=?2
+         )",
+        params![root_id, scan_id],
+    )?;
+    transaction.execute(
+        "DELETE FROM scan_directory_usage_path_changes WHERE scan_id=?1 AND root_id=?2",
+        params![scan_id, root_id],
     )?;
     Ok(())
 }
@@ -587,6 +1225,66 @@ pub fn ensure_directory_usage(connection: &mut rusqlite::Connection) -> rusqlite
         transaction.commit()?;
     }
     Ok(())
+}
+
+pub fn ensure_directory_usage_for_root(
+    connection: &mut rusqlite::Connection,
+    root_id: i64,
+) -> rusqlite::Result<()> {
+    let needs_rebuild: bool = connection.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM directory_usage_state WHERE root_id=?1 AND state='ready')
+         AND NOT EXISTS(SELECT 1 FROM scan_runs WHERE root_id=?1 AND state='running')",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    if !needs_rebuild {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let scan_id = transaction
+        .query_row(
+            "SELECT scan_id FROM scan_runs WHERE root_id=?1 ORDER BY scan_id DESC LIMIT 1",
+            [root_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    rebuild_directory_usage(&transaction, root_id, scan_id)?;
+    transaction.commit()
+}
+
+pub(crate) fn rebuild_directory_usage_for_root(
+    connection: &mut rusqlite::Connection,
+    root_id: i64,
+) -> rusqlite::Result<bool> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let blocked: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scan_runs WHERE root_id=?1 AND state='running')
+             OR EXISTS(SELECT 1 FROM operations o JOIN operation_items i ON i.operation_id=o.operation_id
+                       WHERE i.root_id=?1 AND o.state='running')",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    if blocked {
+        return Ok(false);
+    }
+    let ready: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directory_usage_state WHERE root_id=?1 AND baseline_valid=1)",
+        [root_id],
+        |row| row.get(0),
+    )?;
+    if ready {
+        return Ok(true);
+    }
+    let scan_id = transaction
+        .query_row(
+            "SELECT scan_id FROM scan_runs WHERE root_id=?1 ORDER BY scan_id DESC LIMIT 1",
+            [root_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    rebuild_directory_usage(&transaction, root_id, scan_id)?;
+    transaction.commit()?;
+    Ok(true)
 }
 
 /// Keyset-paginated children query; the UI can browse large roots without loading the full index.
@@ -628,6 +1326,8 @@ pub fn list_directory_page(
                 relative_path: row.get(4)?,
                 extension: row.get(5)?,
                 size_bytes: row.get(6)?,
+                aggregate_size_bytes: None,
+                aggregate_file_count: None,
                 modified_at_ns: row.get(7)?,
             })
         },
@@ -645,13 +1345,23 @@ pub fn directory_page(
     extension: Option<&str>,
 ) -> rusqlite::Result<DirectoryPage> {
     let limit = limit.clamp(1, 200) as usize;
+    let aggregate_state: String = connection.query_row(
+        "SELECT CASE WHEN s.state='ready' THEN 'ready'
+                     WHEN EXISTS(SELECT 1 FROM directory_usage u WHERE u.root_id=?1) THEN 'stale'
+                     ELSE 'building' END
+         FROM (SELECT 1) seed LEFT JOIN directory_usage_state s ON s.root_id=?1",
+        [root_id],
+        |row| row.get(0),
+    )?;
     let mut statement = connection.prepare(
-        "SELECT entry_id, entry_kind, name, canonical_path, relative_path, extension, size_bytes, modified_at_ns
-         FROM indexed_entries WHERE root_id = ?1 AND entry_state = 'present'
-           AND ((?2 IS NULL AND parent_path_key IS NULL) OR parent_path_key = ?2)
-           AND (?3 IS NULL OR entry_kind = 'directory' OR lower(extension) = lower(?3))
-           AND (?4 IS NULL OR name COLLATE NOCASE > ?4 OR (name COLLATE NOCASE = ?4 AND entry_id > ?5))
-         ORDER BY name COLLATE NOCASE, entry_id LIMIT ?6",
+        "SELECT e.entry_id, e.entry_kind, e.name, e.canonical_path, e.relative_path, e.extension, e.size_bytes, e.modified_at_ns,
+                u.total_bytes,u.file_count
+         FROM indexed_entries e LEFT JOIN directory_usage u ON u.root_id=e.root_id AND u.path_key=e.path_key AND e.entry_kind='directory'
+         WHERE e.root_id = ?1 AND e.entry_state = 'present'
+           AND ((?2 IS NULL AND e.parent_path_key IS NULL) OR e.parent_path_key = ?2)
+           AND (?3 IS NULL OR e.entry_kind = 'directory' OR lower(e.extension) = lower(?3))
+           AND (?4 IS NULL OR e.name COLLATE NOCASE > ?4 OR (e.name COLLATE NOCASE = ?4 AND e.entry_id > ?5))
+         ORDER BY e.name COLLATE NOCASE, e.entry_id LIMIT ?6",
     )?;
     let rows = statement.query_map(
         params![
@@ -677,6 +1387,8 @@ pub fn directory_page(
                 extension: row.get(5)?,
                 size_bytes: row.get(6)?,
                 modified_at_ns: row.get(7)?,
+                aggregate_size_bytes: row.get(8)?,
+                aggregate_file_count: row.get(9)?,
             })
         },
     )?;
@@ -687,6 +1399,7 @@ pub fn directory_page(
     }
     let last = results.last();
     Ok(DirectoryPage {
+        aggregate_state,
         next_name: if has_more {
             last.map(|row| row.name.clone())
         } else {
@@ -702,7 +1415,8 @@ pub fn directory_page(
     })
 }
 
-/// Returns cached recursive sizes where available and an exact recursive fallback for dirty roots.
+/// Returns cached recursive sizes; dirty roots are rebuilt separately instead of running an
+/// unbounded recursive fallback query while holding the application's database lock.
 pub fn largest_directories(
     connection: &rusqlite::Connection,
     root_id: Option<i64>,
@@ -719,6 +1433,27 @@ pub fn largest_directories(
         [root_id],
         |row| row.get(0),
     )?;
+    let aggregate_state = if all_ready {
+        "ready"
+    } else {
+        let has_cached: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM directory_usage u JOIN selected_roots r ON r.root_id=u.root_id
+              WHERE r.is_active=1 AND (?1 IS NULL OR r.root_id=?1))",
+            [root_id],
+            |row| row.get(0),
+        )?;
+        if has_cached { "stale" } else { "building" }
+    };
+    if aggregate_state == "building" {
+        return Ok(IntelligenceDirectoryPage {
+            aggregate_state: aggregate_state.into(),
+            results: Vec::new(),
+            next_size_bytes: None,
+            next_root_id: None,
+            next_entry_id: None,
+            has_more: false,
+        });
+    }
     let cached_query = "SELECT d.entry_id,d.root_id,r.canonical_path,d.canonical_path,d.relative_path,d.name,
            u.total_bytes,u.file_count,d.modified_at_ns,
            COALESCE((SELECT s.coverage_complete FROM scan_runs s WHERE s.root_id=d.root_id ORDER BY s.scan_id DESC LIMIT 1),0),
@@ -768,11 +1503,13 @@ pub fn largest_directories(
          SELECT entry_id, root_id, root_path, canonical_path, relative_path, name, total_bytes, file_count,
            modified_at_ns, coverage_complete, last_scan_at
          FROM rows ORDER BY total_bytes DESC, root_id, entry_id LIMIT ?7";
-    let mut statement = connection.prepare(if all_ready {
-        cached_query
-    } else {
-        fallback_query
-    })?;
+    let mut statement = connection.prepare(
+        if aggregate_state == "ready" || aggregate_state == "stale" {
+            cached_query
+        } else {
+            fallback_query
+        },
+    )?;
     let rows = statement.query_map(
         params![
             root_id,
@@ -806,6 +1543,7 @@ pub fn largest_directories(
     }
     let last = results.last();
     Ok(IntelligenceDirectoryPage {
+        aggregate_state: aggregate_state.into(),
         next_size_bytes: if has_more {
             last.map(|item| item.size_bytes)
         } else {
@@ -923,11 +1661,30 @@ pub fn validate_directory_path(
 pub fn dashboard_snapshot(
     connection: &rusqlite::Connection,
 ) -> rusqlite::Result<DashboardSnapshot> {
+    let aggregate_state: String = connection.query_row(
+        "SELECT CASE
+           WHEN EXISTS(
+             SELECT 1 FROM selected_roots r WHERE r.is_active=1
+               AND NOT EXISTS(SELECT 1 FROM directory_usage u WHERE u.root_id=r.root_id AND u.path_key=r.path_key)
+           ) THEN 'building'
+           WHEN EXISTS(
+             SELECT 1 FROM selected_roots r LEFT JOIN directory_usage_state s ON s.root_id=r.root_id
+             WHERE r.is_active=1 AND COALESCE(s.state,'dirty')<>'ready'
+           ) THEN 'stale'
+           ELSE 'ready'
+         END",
+        [],
+        |row| row.get(0),
+    )?;
     let (indexed_bytes, file_count, directory_count) = connection.query_row(
-        "SELECT COALESCE(SUM(CASE WHEN entry_kind = 'file' THEN COALESCE(size_bytes, 0) ELSE 0 END), 0),
-                COALESCE(SUM(entry_kind = 'file'), 0), COALESCE(SUM(entry_kind = 'directory'), 0)
-         FROM indexed_entries e JOIN selected_roots r ON r.root_id = e.root_id
-         WHERE r.is_active = 1 AND e.entry_state = 'present'",
+        "SELECT COALESCE((SELECT SUM(u.total_bytes) FROM selected_roots r
+                           LEFT JOIN directory_usage u ON u.root_id=r.root_id AND u.path_key=r.path_key
+                           WHERE r.is_active=1),0),
+                COALESCE((SELECT SUM(u.file_count) FROM selected_roots r
+                           LEFT JOIN directory_usage u ON u.root_id=r.root_id AND u.path_key=r.path_key
+                           WHERE r.is_active=1),0),
+                COALESCE((SELECT COUNT(*) FROM directory_usage u JOIN selected_roots r ON r.root_id=u.root_id
+                           WHERE r.is_active=1 AND u.path_key<>r.path_key),0)",
         [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let largest_file = connection
@@ -959,94 +1716,133 @@ pub fn dashboard_snapshot(
         indexed_bytes,
         file_count,
         directory_count,
+        aggregate_state,
         largest_file,
         roots: list_selected_roots(connection)?,
         coverage: get_search_coverage(connection)?,
     })
 }
 
-/// Aggregates descendant bytes into immediate directories and keeps direct files as individual
-/// entries. Only the largest 24 entries cross IPC; the exact remaining bytes stay in a remainder.
+/// Reads one directory's cached recursive totals and ranks only its immediate indexed children.
+/// The map never scans all descendants during navigation; only the bounded top 24 items cross IPC.
 pub fn treemap_summary(
     connection: &rusqlite::Connection,
     root_id: i64,
     directory_path_key: Option<&str>,
     directory_path: &str,
 ) -> rusqlite::Result<TreemapSummary> {
-    let relative_prefix: String = if let Some(path_key) = directory_path_key {
-        connection.query_row(
-            "SELECT relative_path FROM indexed_entries WHERE root_id = ?1 AND path_key = ?2 AND entry_kind = 'directory' AND entry_state = 'present'",
-            params![root_id, path_key], |row| row.get(0),
-        )?
-    } else {
-        String::new()
-    };
-    let prefix = if relative_prefix.is_empty() {
-        String::new()
-    } else {
-        format!("{}\\", relative_prefix.replace('/', "\\"))
-    };
-    let (total_bytes, file_count): (i64, i64) = connection.query_row(
-        "SELECT COALESCE(SUM(COALESCE(size_bytes, 0)),0), COUNT(*) FROM indexed_entries
-         WHERE root_id = ?1 AND entry_state = 'present' AND entry_kind = 'file'
-           AND (?2 = '' OR (relative_path >= ?2 AND relative_path < ?3))",
-        params![root_id, prefix, format!("{}\u{10ffff}", prefix)],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+    let root_path_key: String = connection.query_row(
+        "SELECT path_key FROM selected_roots WHERE root_id=?1 AND is_active=1",
+        [root_id],
+        |row| row.get(0),
     )?;
-    let mut statement = connection.prepare(
-        "WITH scoped AS (
-           SELECT COALESCE(size_bytes,0) AS bytes, relative_path, canonical_path, name AS file_name,
-             CASE WHEN instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) > 0
-               THEN substr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), 1,
-                    instr(replace(substr(relative_path, length(?2) + 1), '/', char(92)), char(92)) - 1)
-               ELSE NULL END AS child_directory,
-             CASE
-               WHEN lower(COALESCE(extension,'')) IN ('jpg','jpeg','png','gif','webp','bmp','tif','tiff','heic','raw') THEN 'Images'
-               WHEN lower(COALESCE(extension,'')) IN ('mp4','mov','mkv','avi','webm','wmv') THEN 'Video'
-               WHEN lower(COALESCE(extension,'')) IN ('mp3','wav','flac','aac','m4a','ogg') THEN 'Audio'
-               WHEN lower(COALESCE(extension,'')) IN ('zip','7z','rar','gz','tar','bz2') THEN 'Archives'
-               WHEN lower(COALESCE(extension,'')) IN ('pdf','doc','docx','txt','rtf','md','xls','xlsx','ppt','pptx','csv') THEN 'Documents'
-               WHEN lower(COALESCE(extension,'')) IN ('rs','ts','tsx','js','jsx','py','c','cpp','h','cs','go','java','html','css','json','sql') THEN 'Code'
-               ELSE 'Other files' END AS category
-           FROM indexed_entries WHERE root_id = ?1 AND entry_state = 'present' AND entry_kind = 'file'
-             AND (?2 = '' OR (relative_path >= ?2 AND relative_path < ?3))
-         ), entries AS (
-           SELECT 'directory' AS item_kind, child_directory AS name, ?2 || child_directory AS item_key,
-             NULL AS canonical_path, 'directory' AS category, SUM(bytes) AS size_bytes, COUNT(*) AS item_count
-           FROM scoped WHERE child_directory IS NOT NULL GROUP BY child_directory
-           UNION ALL
-           SELECT 'file', file_name, relative_path, canonical_path, category, bytes, 1
-           FROM scoped WHERE child_directory IS NULL
-         ), ranked AS (
-           SELECT *, ROW_NUMBER() OVER (ORDER BY size_bytes DESC, item_kind, name COLLATE NOCASE, item_key) AS rank
-           FROM entries
-         ), chosen AS (SELECT * FROM ranked WHERE rank <= 24), remainder AS (
-           SELECT SUM(size_bytes) AS size_bytes, SUM(item_count) AS item_count FROM ranked WHERE rank > 24
-         )
-         SELECT item_key, name, item_kind, category, canonical_path, size_bytes, item_count FROM chosen
-         UNION ALL SELECT 'other', 'More entries', 'other', 'other', NULL, size_bytes, item_count FROM remainder WHERE COALESCE(size_bytes,0) > 0
-         ORDER BY 6 DESC, 1",
+    let path_key = directory_path_key.unwrap_or(&root_path_key);
+    let (aggregate_state, total_bytes, file_count): (String, i64, i64) = connection.query_row(
+        "SELECT CASE WHEN s.state='ready' THEN 'ready'
+                     WHEN EXISTS(SELECT 1 FROM directory_usage u WHERE u.root_id=?1 AND u.path_key=?2) THEN 'stale'
+                     ELSE 'building' END,
+                COALESCE(u.total_bytes,0), COALESCE(u.file_count,0)
+         FROM (SELECT 1) seed
+         LEFT JOIN directory_usage_state s ON s.root_id=?1
+         LEFT JOIN directory_usage u ON u.root_id=?1 AND u.path_key=?2",
+        params![root_id, path_key],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let rows = statement.query_map(
-        params![root_id, prefix, format!("{}\u{10ffff}", prefix)],
-        |row| {
-            Ok(TreemapItem {
-                key: row.get(0)?,
-                name: row.get(1)?,
-                item_kind: row.get(2)?,
-                category: row.get(3)?,
-                canonical_path: row.get(4)?,
-                size_bytes: row.get(5)?,
-                item_count: row.get(6)?,
-            })
-        },
+    let coverage_complete = connection.query_row(
+        "SELECT COALESCE((SELECT coverage_complete FROM scan_runs WHERE root_id=?1 ORDER BY scan_id DESC LIMIT 1),0)",
+        [root_id],
+        |row| Ok(row.get::<_, i64>(0)? != 0),
     )?;
+    let mut items = Vec::new();
+    if aggregate_state != "building" {
+        let mut directories = connection.prepare(
+            "SELECT d.path_key,d.entry_id,d.name,u.total_bytes,u.file_count
+             FROM indexed_entries d JOIN directory_usage u ON u.root_id=d.root_id AND u.path_key=d.path_key
+             WHERE d.root_id=?1 AND d.parent_path_key=?2 AND d.entry_state='present' AND d.entry_kind='directory'
+             ORDER BY u.total_bytes DESC,d.name COLLATE NOCASE,d.entry_id LIMIT 24",
+        )?;
+        items.extend(
+            directories
+                .query_map(params![root_id, path_key], |row| {
+                    Ok(TreemapItem {
+                        key: row.get(0)?,
+                        entry_id: row.get(1)?,
+                        name: row.get(2)?,
+                        item_kind: "directory".into(),
+                        category: "directory".into(),
+                        canonical_path: None,
+                        size_bytes: row.get(3)?,
+                        item_count: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+
+        let mut files = connection.prepare(
+            "SELECT f.path_key,f.entry_id,f.name,
+               CASE
+                 WHEN lower(COALESCE(f.extension,'')) IN ('jpg','jpeg','png','gif','webp','bmp','tif','tiff','heic','raw') THEN 'Images'
+                 WHEN lower(COALESCE(f.extension,'')) IN ('mp4','mov','mkv','avi','webm','wmv') THEN 'Video'
+                 WHEN lower(COALESCE(f.extension,'')) IN ('mp3','wav','flac','aac','m4a','ogg') THEN 'Audio'
+                 WHEN lower(COALESCE(f.extension,'')) IN ('zip','7z','rar','gz','tar','bz2') THEN 'Archives'
+                 WHEN lower(COALESCE(f.extension,'')) IN ('pdf','doc','docx','txt','rtf','md','xls','xlsx','ppt','pptx','csv') THEN 'Documents'
+                 WHEN lower(COALESCE(f.extension,'')) IN ('rs','ts','tsx','js','jsx','py','c','cpp','h','cs','go','java','html','css','json','sql') THEN 'Code'
+                 ELSE 'Other files' END,
+               f.canonical_path,COALESCE(f.size_bytes,0)
+             FROM indexed_entries f
+             WHERE f.root_id=?1 AND f.parent_path_key=?2 AND f.entry_state='present' AND f.entry_kind='file'
+             ORDER BY f.size_bytes DESC,f.name COLLATE NOCASE,f.entry_id LIMIT 24",
+        )?;
+        items.extend(
+            files
+                .query_map(params![root_id, path_key], |row| {
+                    Ok(TreemapItem {
+                        key: row.get(0)?,
+                        entry_id: row.get(1)?,
+                        name: row.get(2)?,
+                        category: row.get(3)?,
+                        item_kind: "file".into(),
+                        canonical_path: row.get(4)?,
+                        size_bytes: row.get(5)?,
+                        item_count: 1,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        items.sort_by(|left, right| {
+            right
+                .size_bytes
+                .cmp(&left.size_bytes)
+                .then_with(|| left.item_kind.cmp(&right.item_kind))
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                .then_with(|| left.key.cmp(&right.key))
+        });
+        items.truncate(24);
+        let visible_bytes = items.iter().map(|item| item.size_bytes).sum::<i64>();
+        let visible_count = items.iter().map(|item| item.item_count).sum::<i64>();
+        let remainder_bytes = total_bytes.saturating_sub(visible_bytes);
+        let remainder_count = file_count.saturating_sub(visible_count);
+        if remainder_bytes > 0 || remainder_count > 0 {
+            items.push(TreemapItem {
+                key: "other".into(),
+                entry_id: None,
+                name: "More entries".into(),
+                item_kind: "other".into(),
+                category: "other".into(),
+                canonical_path: None,
+                size_bytes: remainder_bytes,
+                item_count: remainder_count,
+            });
+        }
+    }
     Ok(TreemapSummary {
         root_id,
         directory_path: directory_path.to_string(),
         total_bytes,
         file_count,
-        items: rows.collect::<rusqlite::Result<_>>()?,
+        aggregate_state,
+        coverage_complete,
+        items,
     })
 }
 
@@ -1397,10 +2193,10 @@ fn upsert_one(
     scan_id: i64,
     root_id: i64,
     entry: &EntryMetadata,
-) -> rusqlite::Result<EntryChange> {
+) -> rusqlite::Result<(EntryChange, Option<(EntryMetadata, String)>)> {
     let existing = transaction
         .query_row(
-            "SELECT entry_id, entry_kind, canonical_path, relative_path, parent_path_key, name, extension,
+            "SELECT entry_id, entry_kind, canonical_path, path_key, relative_path, parent_path_key, name, extension,
                 size_bytes, created_at_ns, modified_at_ns, attributes, volume_id, file_id, identity_kind,
                 entry_state
              FROM indexed_entries WHERE root_id = ?1 AND path_key = ?2",
@@ -1415,12 +2211,12 @@ fn upsert_one(
                 "UPDATE indexed_entries SET last_seen_scan_id = ?1 WHERE entry_id = ?2",
                 params![scan_id, entry_id],
             )?;
-            return Ok(EntryChange::Unchanged);
+            return Ok((EntryChange::Unchanged, Some((previous, previous_state))));
         } else {
             EntryChange::Modified
         };
         write_entry_update(transaction, scan_id, entry_id, entry)?;
-        return Ok(change);
+        return Ok((change, Some((previous, previous_state))));
     }
 
     if let (Some(volume_id), Some(file_id)) = (&entry.volume_id, &entry.file_id) {
@@ -1436,8 +2232,15 @@ fn upsert_one(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         if let [entry_id] = matching_ids.as_slice() {
+            let previous = transaction.query_row(
+                "SELECT entry_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,
+                        size_bytes,created_at_ns,modified_at_ns,attributes,volume_id,file_id,identity_kind,entry_state
+                 FROM indexed_entries WHERE entry_id=?1",
+                [entry_id],
+                metadata_from_row,
+            )?;
             write_entry_update(transaction, scan_id, *entry_id, entry)?;
-            return Ok(EntryChange::Moved);
+            return Ok((EntryChange::Moved, Some((previous.1, previous.2))));
         }
     }
 
@@ -1466,7 +2269,7 @@ fn upsert_one(
             scan_id
         ],
     )?;
-    Ok(EntryChange::Added)
+    Ok((EntryChange::Added, None))
 }
 
 fn metadata_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, EntryMetadata, String)> {
@@ -1480,20 +2283,20 @@ fn metadata_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, EntryMet
                 EntryKind::File
             },
             canonical_path: row.get(2)?,
-            path_key: String::new(),
-            relative_path: row.get(3)?,
-            parent_path_key: row.get(4)?,
-            name: row.get(5)?,
-            extension: row.get(6)?,
-            size_bytes: row.get(7)?,
-            created_at_ns: row.get(8)?,
-            modified_at_ns: row.get(9)?,
-            attributes: row.get(10)?,
-            volume_id: row.get(11)?,
-            file_id: row.get(12)?,
-            identity_kind: row.get(13)?,
+            path_key: row.get(3)?,
+            relative_path: row.get(4)?,
+            parent_path_key: row.get(5)?,
+            name: row.get(6)?,
+            extension: row.get(7)?,
+            size_bytes: row.get(8)?,
+            created_at_ns: row.get(9)?,
+            modified_at_ns: row.get(10)?,
+            attributes: row.get(11)?,
+            volume_id: row.get(12)?,
+            file_id: row.get(13)?,
+            identity_kind: row.get(14)?,
         },
-        row.get(14)?,
+        row.get(15)?,
     ))
 }
 
@@ -1549,17 +2352,18 @@ fn write_entry_update(
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
+    use rusqlite::{Connection, TransactionBehavior, params};
 
     use crate::migrations::{migrate, recover_interrupted_scans};
 
     use super::{
         EntryKind, EntryMetadata, ScanOutcome, ScanProgress, SearchRequest, SearchSort,
-        UpsertCounts, add_exclusion, add_selected_root, begin_scan, dashboard_snapshot,
-        directory_page, empty_directories, finish_scan, largest_directories, list_directory_page,
-        list_exclusions, rebuild_directory_usage, remove_exclusion, remove_selected_root,
-        search_entries, set_content_index_enabled, treemap_summary, upsert_entries,
-        validate_directory_path,
+        UpsertCounts, add_exclusion, add_selected_root, apply_parent_aggregate_delta, begin_scan,
+        dashboard_snapshot, directory_page, empty_directories, ensure_directory_usage_for_root,
+        finish_scan, largest_directories, list_directory_page, list_exclusions,
+        rebuild_directory_usage, rebuild_directory_usage_subtree, remove_exclusion,
+        remove_selected_root, search_entries, set_content_index_enabled, treemap_summary,
+        upsert_entries, validate_directory_path,
     };
 
     fn test_db() -> Connection {
@@ -1626,6 +2430,7 @@ mod tests {
         assert_eq!(summary.directory_count, 0);
         assert!(summary.largest_file.is_none());
         assert!(summary.roots.is_empty());
+        assert_eq!(summary.aggregate_state, "ready");
     }
 
     #[test]
@@ -1669,18 +2474,39 @@ mod tests {
         )
         .unwrap();
 
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
+
         let snapshot = dashboard_snapshot(&connection).unwrap();
+        assert_eq!(snapshot.aggregate_state, "ready");
         assert_eq!(snapshot.indexed_bytes, 200);
         assert_eq!(snapshot.file_count, 2);
         assert_eq!(snapshot.directory_count, 1);
         assert_eq!(snapshot.largest_file.unwrap().name, "guide.pdf");
 
         let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
+        assert_eq!(map.aggregate_state, "ready");
         assert_eq!(map.total_bytes, 200);
         assert_eq!(map.file_count, 2);
         let folder_tile = map.items.iter().find(|item| item.name == "docs").unwrap();
         assert_eq!(folder_tile.item_kind, "directory");
         assert_eq!(folder_tile.size_bytes, 120);
+        let children = directory_page(
+            &connection,
+            root.root_id,
+            Some("c:\\fixture"),
+            None,
+            None,
+            50,
+            None,
+        )
+        .unwrap();
+        let folder_row = children
+            .results
+            .iter()
+            .find(|row| row.name == "docs")
+            .unwrap();
+        assert_eq!(folder_row.aggregate_size_bytes, Some(120));
+        assert_eq!(folder_row.aggregate_file_count, Some(1));
         let docs_map = treemap_summary(
             &connection,
             root.root_id,
@@ -1697,6 +2523,58 @@ mod tests {
                 .sum::<i64>(),
             docs_map.total_bytes
         );
+
+        connection
+            .execute(
+                "UPDATE indexed_entries SET size_bytes=130 WHERE name='guide.pdf'",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE directory_usage_state SET state='dirty' WHERE root_id=?1",
+                [root.root_id],
+            )
+            .unwrap();
+        let stale = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
+        assert_eq!(stale.aggregate_state, "stale");
+        assert_eq!(
+            stale.total_bytes, 200,
+            "stale cached data is labeled, not presented as fresh"
+        );
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
+        let refreshed = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
+        assert_eq!(refreshed.aggregate_state, "ready");
+        assert_eq!(refreshed.total_bytes, 210);
+    }
+
+    #[test]
+    fn dashboard_uses_cached_totals_and_reports_missing_aggregate_as_building() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let snapshot = dashboard_snapshot(&connection).unwrap();
+        assert_eq!(snapshot.aggregate_state, "building");
+        assert_eq!((snapshot.indexed_bytes, snapshot.file_count), (0, 0));
+
+        let plan = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT e.entry_id,e.root_id,r.canonical_path,e.entry_kind,e.canonical_path,
+                    e.relative_path,e.name,e.extension,e.size_bytes,e.modified_at_ns,0
+                 FROM indexed_entries e JOIN selected_roots r ON r.root_id=e.root_id
+                 WHERE r.is_active=1 AND e.entry_state='present' AND e.entry_kind='file'
+                 ORDER BY e.size_bytes DESC,e.root_id,e.entry_id LIMIT 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join(" ");
+        assert!(
+            plan.contains("indexed_entries_global_size"),
+            "query plan: {plan}"
+        );
+        assert_eq!(snapshot.roots[0].root_id, root.root_id);
     }
 
     #[test]
@@ -1751,6 +2629,8 @@ mod tests {
         )
         .unwrap();
 
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
+
         let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
         assert_eq!(map.total_bytes, 164);
         assert_eq!(map.file_count, 3);
@@ -1784,6 +2664,27 @@ mod tests {
             .unwrap();
         assert_eq!(metadata_tile.item_kind, "file");
         assert_eq!(metadata_tile.size_bytes, 20);
+    }
+
+    #[test]
+    fn treemap_does_not_recursively_aggregate_during_first_active_scan() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let mut file = entry(
+            "C:\\fixture\\large.bin",
+            "large.bin",
+            "large.bin",
+            EntryKind::File,
+            None,
+        );
+        file.size_bytes = Some(1024);
+        upsert_entries(&mut connection, scan, &[file]).unwrap();
+
+        let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
+        assert_eq!(map.aggregate_state, "building");
+        assert_eq!(map.total_bytes, 0);
+        assert!(map.items.is_empty());
     }
 
     #[test]
@@ -1850,6 +2751,8 @@ mod tests {
             None,
         )
         .unwrap();
+
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
 
         let largest =
             largest_directories(&connection, Some(root.root_id), 0, None, None, None, 1).unwrap();
@@ -1926,6 +2829,8 @@ mod tests {
             None,
         )
         .unwrap();
+
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
         let initial =
             largest_directories(&connection, Some(root.root_id), 0, None, None, None, 10).unwrap();
         assert_eq!(
@@ -2009,6 +2914,7 @@ mod tests {
             None,
         )
         .unwrap();
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
         let reconciled =
             largest_directories(&connection, Some(root.root_id), 0, None, None, None, 10).unwrap();
         assert_eq!(
@@ -2020,6 +2926,438 @@ mod tests {
                 .size_bytes,
             0
         );
+    }
+
+    #[test]
+    fn incremental_scan_updates_deep_and_wide_totals_without_rebuilding_the_root() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let first_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let a = entry("C:\\fixture\\a", "a", "a", EntryKind::Directory, None);
+        let deep = entry(
+            "C:\\fixture\\a\\deep",
+            "a\\deep",
+            "deep",
+            EntryKind::Directory,
+            None,
+        );
+        let b = entry("C:\\fixture\\b", "b", "b", EntryKind::Directory, None);
+        let mut one = entry(
+            "C:\\fixture\\a\\one.bin",
+            "a\\one.bin",
+            "one.bin",
+            EntryKind::File,
+            Some(1),
+        );
+        one.size_bytes = Some(10);
+        let mut two = entry(
+            "C:\\fixture\\a\\deep\\two.bin",
+            "a\\deep\\two.bin",
+            "two.bin",
+            EntryKind::File,
+            Some(2),
+        );
+        two.size_bytes = Some(20);
+        let mut three = entry(
+            "C:\\fixture\\b\\three.bin",
+            "b\\three.bin",
+            "three.bin",
+            EntryKind::File,
+            Some(3),
+        );
+        three.size_bytes = Some(30);
+        upsert_entries(
+            &mut connection,
+            first_scan,
+            &[a.clone(), deep.clone(), b.clone(), one, two, three],
+        )
+        .unwrap();
+        finish_scan(
+            &mut connection,
+            first_scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+        let first_state: String = connection
+            .query_row(
+                "SELECT state FROM directory_usage_state WHERE root_id=?1",
+                [root.root_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_state, "dirty", "initial full aggregate is deferred");
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
+
+        let next_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let mut changed_one = entry(
+            "C:\\fixture\\a\\one.bin",
+            "a\\one.bin",
+            "one.bin",
+            EntryKind::File,
+            Some(1),
+        );
+        changed_one.size_bytes = Some(15);
+        let mut moved_two = entry(
+            "C:\\fixture\\b\\two.bin",
+            "b\\two.bin",
+            "two.bin",
+            EntryKind::File,
+            Some(2),
+        );
+        moved_two.size_bytes = Some(25);
+        let mut added = entry(
+            "C:\\fixture\\a\\new.bin",
+            "a\\new.bin",
+            "new.bin",
+            EntryKind::File,
+            None,
+        );
+        added.size_bytes = Some(5);
+        upsert_entries(
+            &mut connection,
+            next_scan,
+            &[a, deep, b, changed_one, moved_two, added],
+        )
+        .unwrap();
+        finish_scan(
+            &mut connection,
+            next_scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+
+        let totals = |path: &str| {
+            connection
+                .query_row(
+                    "SELECT total_bytes,file_count FROM directory_usage WHERE root_id=?1 AND path_key=?2",
+                    params![root.root_id, path],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(totals("c:\\fixture"), (45, 3));
+        assert_eq!(totals("c:\\fixture\\a"), (20, 2));
+        assert_eq!(totals("c:\\fixture\\a\\deep"), (0, 0));
+        assert_eq!(totals("c:\\fixture\\b"), (25, 1));
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM directory_usage_state WHERE root_id=?1",
+                [root.root_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "ready");
+    }
+
+    #[test]
+    fn incremental_directory_rename_moves_cached_paths_and_preserves_totals() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let first_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let folder = entry(
+            "C:\\fixture\\before",
+            "before",
+            "before",
+            EntryKind::Directory,
+            Some(1),
+        );
+        let mut file = entry(
+            "C:\\fixture\\before\\item.bin",
+            "before\\item.bin",
+            "item.bin",
+            EntryKind::File,
+            Some(2),
+        );
+        file.size_bytes = Some(71);
+        upsert_entries(&mut connection, first_scan, &[folder, file]).unwrap();
+        finish_scan(
+            &mut connection,
+            first_scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
+
+        let rename_scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let folder = entry(
+            "C:\\fixture\\after",
+            "after",
+            "after",
+            EntryKind::Directory,
+            Some(1),
+        );
+        let mut file = entry(
+            "C:\\fixture\\after\\item.bin",
+            "after\\item.bin",
+            "item.bin",
+            EntryKind::File,
+            Some(2),
+        );
+        file.size_bytes = Some(71);
+        upsert_entries(&mut connection, rename_scan, &[folder, file]).unwrap();
+        finish_scan(
+            &mut connection,
+            rename_scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+
+        let root_total: (i64, i64) = connection
+            .query_row(
+                "SELECT total_bytes,file_count FROM directory_usage WHERE root_id=?1 AND path_key='c:\\fixture'",
+                [root.root_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(root_total, (71, 1));
+        let renamed_total: (i64, i64) = connection
+            .query_row(
+                "SELECT total_bytes,file_count FROM directory_usage WHERE root_id=?1 AND path_key='c:\\fixture\\after'",
+                [root.root_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(renamed_total, (71, 1));
+        let old_path_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM directory_usage WHERE root_id=?1 AND path_key='c:\\fixture\\before'",
+                [root.root_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_path_count, 0);
+    }
+
+    #[test]
+    fn targeted_subtree_rebuild_repairs_its_ancestors_without_touching_siblings() {
+        let mut connection = test_db();
+        let root = add_selected_root(&mut connection, "C:\\fixture", "c:\\fixture").unwrap();
+        let scan = begin_scan(&mut connection, root.root_id).unwrap();
+        let a = entry("C:\\fixture\\a", "a", "a", EntryKind::Directory, None);
+        let deep = entry(
+            "C:\\fixture\\a\\deep",
+            "a\\deep",
+            "deep",
+            EntryKind::Directory,
+            None,
+        );
+        let b = entry("C:\\fixture\\b", "b", "b", EntryKind::Directory, None);
+        let mut deep_file = entry(
+            "C:\\fixture\\a\\deep\\file.bin",
+            "a\\deep\\file.bin",
+            "file.bin",
+            EntryKind::File,
+            None,
+        );
+        deep_file.size_bytes = Some(20);
+        let mut sibling_file = entry(
+            "C:\\fixture\\b\\keep.bin",
+            "b\\keep.bin",
+            "keep.bin",
+            EntryKind::File,
+            None,
+        );
+        sibling_file.size_bytes = Some(30);
+        upsert_entries(
+            &mut connection,
+            scan,
+            &[a, deep, b, deep_file, sibling_file],
+        )
+        .unwrap();
+        finish_scan(
+            &mut connection,
+            scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
+
+        connection
+            .execute(
+                "UPDATE indexed_entries SET size_bytes=25 WHERE path_key='c:\\fixture\\a\\deep\\file.bin'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            rebuild_directory_usage_subtree(&mut connection, root.root_id, "c:\\fixture\\a")
+                .unwrap()
+        );
+        let root_total: i64 = connection
+            .query_row(
+                "SELECT total_bytes FROM directory_usage WHERE root_id=?1 AND path_key='c:\\fixture'",
+                [root.root_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let a_total: i64 = connection
+            .query_row(
+                "SELECT total_bytes FROM directory_usage WHERE root_id=?1 AND path_key='c:\\fixture\\a'",
+                [root.root_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let b_total: i64 = connection
+            .query_row(
+                "SELECT total_bytes FROM directory_usage WHERE root_id=?1 AND path_key='c:\\fixture\\b'",
+                [root.root_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((root_total, a_total, b_total), (55, 25, 30));
+    }
+
+    #[test]
+    fn browse_reads_remain_available_during_a_separate_connection_aggregate_rebuild() {
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "atlas-aggregate-contention-{}-{stamp}.sqlite3",
+            std::process::id()
+        ));
+        let mut writer = Connection::open(&path).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut writer).unwrap();
+        let root =
+            add_selected_root(&mut writer, "C:\\atlas-contention", "c:\\atlas-contention").unwrap();
+        let scan = begin_scan(&mut writer, root.root_id).unwrap();
+        writer
+            .execute(
+                "INSERT INTO indexed_entries(root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,size_bytes,last_seen_scan_id) VALUES(?1,'directory','C:\\atlas-contention\\wide','c:\\atlas-contention\\wide','wide','c:\\atlas-contention','wide',NULL,?2)",
+                params![root.root_id, scan],
+            )
+            .unwrap();
+        writer
+            .execute_batch("DROP TRIGGER indexed_entries_ai; DROP TRIGGER indexed_entries_ad; DROP TRIGGER indexed_entries_au;")
+            .unwrap();
+        {
+            let transaction = writer.transaction().unwrap();
+            let mut insert = transaction
+                .prepare_cached(
+                    "INSERT INTO indexed_entries(root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,size_bytes,last_seen_scan_id) VALUES(?1,'file',?2,?3,?4,'c:\\atlas-contention\\wide',?5,'bin',42,?6)",
+                )
+                .unwrap();
+            for index in 0..100_000 {
+                let name = format!("file-{index:06}.bin");
+                let relative = format!("wide\\{name}");
+                let canonical = format!("C:\\atlas-contention\\{relative}");
+                insert
+                    .execute(params![
+                        root.root_id,
+                        canonical,
+                        canonical.to_lowercase(),
+                        relative.to_lowercase(),
+                        name,
+                        scan
+                    ])
+                    .unwrap();
+            }
+            drop(insert);
+            transaction.commit().unwrap();
+        }
+        finish_scan(
+            &mut writer,
+            scan,
+            ScanOutcome::Complete,
+            ScanProgress::default(),
+            None,
+        )
+        .unwrap();
+        ensure_directory_usage_for_root(&mut writer, root.root_id).unwrap();
+        let mut dashboard_times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let started = Instant::now();
+            let snapshot = dashboard_snapshot(&writer).unwrap();
+            assert_eq!(snapshot.file_count, 100_000);
+            dashboard_times.push(started.elapsed().as_micros());
+        }
+        dashboard_times.sort_unstable();
+        eprintln!(
+            "dashboard startup-query optimized file_rows=100000 p95={}us",
+            dashboard_times[4]
+        );
+        let reader = Connection::open(&path).unwrap();
+        reader.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_path = path.clone();
+        let root_id = root.root_id;
+        let worker = thread::spawn(move || {
+            let mut worker_connection = Connection::open(worker_path).unwrap();
+            worker_connection
+                .busy_timeout(Duration::from_secs(10))
+                .unwrap();
+            let transaction = worker_connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            started_tx.send(()).unwrap();
+            let started = Instant::now();
+            rebuild_directory_usage(&transaction, root_id, None).unwrap();
+            transaction.commit().unwrap();
+            started.elapsed()
+        });
+        started_rx.recv().unwrap();
+        let mut map_times = Vec::new();
+        let mut page_times = Vec::new();
+        for _ in 0..10 {
+            let started = Instant::now();
+            let map = treemap_summary(
+                &reader,
+                root.root_id,
+                Some("c:\\atlas-contention\\wide"),
+                "C:\\atlas-contention\\wide",
+            )
+            .unwrap();
+            map_times.push(started.elapsed().as_micros());
+            assert_eq!(map.total_bytes, 100_000 * 42);
+            assert!(map.items.len() <= 25);
+            let started = Instant::now();
+            let page = directory_page(
+                &reader,
+                root.root_id,
+                Some("c:\\atlas-contention\\wide"),
+                None,
+                None,
+                100,
+                None,
+            )
+            .unwrap();
+            assert_eq!(page.results.len(), 100);
+            page_times.push(started.elapsed().as_micros());
+        }
+        map_times.sort_unstable();
+        page_times.sort_unstable();
+        let rebuild_time = worker.join().unwrap();
+        eprintln!(
+            "aggregate contention entries=100000 rebuild={}ms treemap-top25-warm-p95={}us explorer-page100-warm-p95={}us",
+            rebuild_time.as_millis(),
+            map_times[9],
+            page_times[9]
+        );
+        assert!(map_times[9] < 500_000);
+        assert!(page_times[9] < 500_000);
+        drop(reader);
+        drop(writer);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
     }
 
     #[test]
@@ -2282,6 +3620,7 @@ mod tests {
         .unwrap();
 
         let interrupted = begin_scan(&mut connection, root.root_id).unwrap();
+        assert!(begin_scan(&mut connection, root.root_id).is_err());
         assert_eq!(recover_interrupted_scans(&connection).unwrap(), 1);
         let (state, coverage_complete, error_summary): (String, i64, Option<String>) = connection
             .query_row(
@@ -2685,6 +4024,18 @@ mod tests {
             directory_plan.contains("indexed_entries_parent"),
             "{directory_plan}"
         );
+        let treemap_file_plan = connection
+            .prepare("EXPLAIN QUERY PLAN SELECT entry_id FROM indexed_entries WHERE root_id=1 AND parent_path_key='c:\\fixture' AND entry_state='present' AND entry_kind='file' ORDER BY size_bytes DESC,name COLLATE NOCASE,entry_id LIMIT 24")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join(" ");
+        assert!(
+            treemap_file_plan.contains("indexed_entries_parent_file_size"),
+            "{treemap_file_plan}"
+        );
         let treemap_plan = connection
             .prepare("EXPLAIN QUERY PLAN SELECT size_bytes FROM indexed_entries WHERE root_id = 1 AND entry_state = 'present' AND entry_kind = 'file' AND relative_path >= 'folder\\' AND relative_path < 'folder\\x'")
             .unwrap()
@@ -2697,6 +4048,7 @@ mod tests {
             treemap_plan.contains("indexed_entries_root_relative"),
             "{treemap_plan}"
         );
+        ensure_directory_usage_for_root(&mut connection, root.root_id).unwrap();
         let map = treemap_summary(&connection, root.root_id, None, "C:\\fixture").unwrap();
         assert_eq!(map.total_bytes, 12_000 * 42);
         assert_eq!(map.file_count, 12_000);
@@ -2704,7 +4056,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "explicit scale benchmark; inserts a disposable synthetic SQLite index up to five million rows"]
+    #[ignore = "explicit scale benchmark; inserts a disposable synthetic SQLite index up to three million rows"]
     fn benchmark_directory_totals_at_plan_scales() {
         use std::time::Instant;
 
@@ -2730,28 +4082,52 @@ mod tests {
                 rusqlite::params![root.root_id,format!("C:\\atlas-benchmark\\{name}"),format!("c:\\atlas-benchmark\\{name}"),name,name,scan],
             ).unwrap();
         }
+        let mut deep_parents = Vec::new();
+        let mut deep_path = "C:\\atlas-benchmark\\folder-001".to_string();
+        let mut deep_relative = "folder-001".to_string();
+        let mut deep_parent = deep_path.to_lowercase();
+        for depth in 0..32 {
+            let name = format!("deep-{depth:02}");
+            deep_path.push('\\');
+            deep_path.push_str(&name);
+            deep_relative.push('\\');
+            deep_relative.push_str(&name);
+            connection.execute(
+                "INSERT INTO indexed_entries(root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,size_bytes,last_seen_scan_id) VALUES(?1,'directory',?2,?3,?4,?5,?6,NULL,?7)",
+                rusqlite::params![root.root_id,deep_path,deep_path.to_lowercase(),deep_relative.to_lowercase(),deep_parent,name,scan],
+            ).unwrap();
+            deep_parent = deep_path.to_lowercase();
+            deep_parents.push((deep_relative.clone(), deep_parent.clone()));
+        }
 
         let max_rows = std::env::var("ATLAS_DIRECTORY_BENCHMARK_MAX_ROWS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(5_000_000);
-        for target in [100_000usize, 1_000_000, 5_000_000]
+            .unwrap_or(3_000_000);
+        for target in [100_000usize, 1_000_000, 3_000_000]
             .into_iter()
             .filter(|target| *target <= max_rows)
         {
             connection
                 .execute("DELETE FROM indexed_entries WHERE entry_kind='file'", [])
                 .unwrap();
+            let insert_started = Instant::now();
             let transaction = connection.transaction().unwrap();
             {
                 let mut insert = transaction.prepare_cached(
                     "INSERT INTO indexed_entries(root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,size_bytes,last_seen_scan_id) VALUES(?1,'file',?2,?3,?4,?5,?6,'bin',42,?7)",
                 ).unwrap();
                 for index in 0..target {
-                    let parent = index % 100;
-                    let parent_name = format!("folder-{parent:03}");
+                    // Keep 90% of files immediate children of folder-000 and distribute the
+                    // rest along a 32-level directory chain to exercise both wide and deep paths.
+                    let (parent_relative, parent_key) = if index % 10 == 0 {
+                        let (relative, key) = &deep_parents[(index / 10) % deep_parents.len()];
+                        (relative.as_str(), key.as_str())
+                    } else {
+                        ("folder-000", "c:\\atlas-benchmark\\folder-000")
+                    };
                     let name = format!("file-{index:07}.bin");
-                    let relative = format!("{parent_name}\\{name}");
+                    let relative = format!("{parent_relative}\\{name}");
                     let path = format!("C:\\atlas-benchmark\\{relative}");
                     insert
                         .execute(rusqlite::params![
@@ -2759,7 +4135,7 @@ mod tests {
                             path,
                             path.to_lowercase(),
                             relative.to_lowercase(),
-                            format!("c:\\atlas-benchmark\\{parent_name}"),
+                            parent_key,
                             name,
                             scan
                         ])
@@ -2767,22 +4143,240 @@ mod tests {
                 }
             }
             transaction.commit().unwrap();
+            let insert_ms = insert_started.elapsed().as_millis();
+            let aggregate_started = Instant::now();
             let transaction = connection.transaction().unwrap();
             rebuild_directory_usage(&transaction, root.root_id, Some(scan)).unwrap();
             transaction.commit().unwrap();
-            let mut durations = Vec::with_capacity(5);
+            let aggregate_build_ms = aggregate_started.elapsed().as_millis();
+            let targeted_started = Instant::now();
+            assert!(
+                rebuild_directory_usage_subtree(
+                    &mut connection,
+                    root.root_id,
+                    "c:\\atlas-benchmark\\folder-000",
+                )
+                .unwrap()
+            );
+            let targeted_subtree_ms = targeted_started.elapsed().as_millis();
+            let narrow_targeted_started = Instant::now();
+            assert!(
+                rebuild_directory_usage_subtree(
+                    &mut connection,
+                    root.root_id,
+                    deep_parents.last().unwrap().1.as_str(),
+                )
+                .unwrap()
+            );
+            let narrow_targeted_subtree_ms = narrow_targeted_started.elapsed().as_millis();
+            let full_rebuild_started = Instant::now();
+            let transaction = connection.transaction().unwrap();
+            rebuild_directory_usage(&transaction, root.root_id, Some(scan)).unwrap();
+            transaction.commit().unwrap();
+            let full_rebuild_ms = full_rebuild_started.elapsed().as_millis();
+            let mut delta_create = Vec::with_capacity(5);
+            let mut delta_delete = Vec::with_capacity(5);
+            let mut delta_resize = Vec::with_capacity(5);
+            let mut delta_move = Vec::with_capacity(5);
+            let deep_parent = deep_parents.last().unwrap().1.as_str();
+            for _ in 0..5 {
+                let start = Instant::now();
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        42,
+                        1
+                    )
+                    .unwrap()
+                );
+                transaction.commit().unwrap();
+                delta_create.push(start.elapsed().as_micros());
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        -42,
+                        -1
+                    )
+                    .unwrap()
+                );
+                transaction.commit().unwrap();
+
+                let start = Instant::now();
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        -42,
+                        -1
+                    )
+                    .unwrap()
+                );
+                transaction.commit().unwrap();
+                delta_delete.push(start.elapsed().as_micros());
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        42,
+                        1
+                    )
+                    .unwrap()
+                );
+                transaction.commit().unwrap();
+
+                let start = Instant::now();
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        13,
+                        0
+                    )
+                    .unwrap()
+                );
+                transaction.commit().unwrap();
+                delta_resize.push(start.elapsed().as_micros());
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        -13,
+                        0
+                    )
+                    .unwrap()
+                );
+                transaction.commit().unwrap();
+
+                let start = Instant::now();
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        -42,
+                        -1
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    apply_parent_aggregate_delta(&transaction, root.root_id, deep_parent, 42, 1)
+                        .unwrap()
+                );
+                transaction.commit().unwrap();
+                delta_move.push(start.elapsed().as_micros());
+                let transaction = connection.transaction().unwrap();
+                assert!(
+                    apply_parent_aggregate_delta(&transaction, root.root_id, deep_parent, -42, -1)
+                        .unwrap()
+                );
+                assert!(
+                    apply_parent_aggregate_delta(
+                        &transaction,
+                        root.root_id,
+                        "c:\\atlas-benchmark\\folder-000",
+                        42,
+                        1
+                    )
+                    .unwrap()
+                );
+                transaction.commit().unwrap();
+            }
+            delta_create.sort_unstable();
+            delta_delete.sort_unstable();
+            delta_resize.sort_unstable();
+            delta_move.sort_unstable();
+            let mut aggregate_durations = Vec::with_capacity(5);
             for _ in 0..5 {
                 let start = Instant::now();
                 let page =
                     largest_directories(&connection, Some(root.root_id), 0, None, None, None, 50)
                         .unwrap();
                 assert_eq!(page.results.len(), 50);
-                durations.push(start.elapsed().as_millis());
+                aggregate_durations.push(start.elapsed().as_micros());
             }
-            durations.sort_unstable();
+            aggregate_durations.sort_unstable();
+
+            let mut map_durations = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let map = treemap_summary(&connection, root.root_id, None, "C:\\atlas-benchmark")
+                    .unwrap();
+                assert!(map.items.len() <= 25);
+                map_durations.push(start.elapsed().as_micros());
+            }
+            map_durations.sort_unstable();
+
+            let mut nested_map_durations = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let map = treemap_summary(
+                    &connection,
+                    root.root_id,
+                    Some("c:\\atlas-benchmark\\folder-000"),
+                    "C:\\atlas-benchmark\\folder-000",
+                )
+                .unwrap();
+                assert!(map.items.len() <= 25);
+                nested_map_durations.push(start.elapsed().as_micros());
+            }
+            nested_map_durations.sort_unstable();
+
+            let deepest_path = format!("C:\\atlas-benchmark\\{}", deep_parents.last().unwrap().0);
+            let deepest_key = deep_parents.last().unwrap().1.as_str();
+            let mut deep_map_durations = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let map =
+                    treemap_summary(&connection, root.root_id, Some(deepest_key), &deepest_path)
+                        .unwrap();
+                assert!(map.items.len() <= 25);
+                deep_map_durations.push(start.elapsed().as_micros());
+            }
+            deep_map_durations.sort_unstable();
+
+            let mut child_page_durations = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let page = directory_page(
+                    &connection,
+                    root.root_id,
+                    Some("c:\\atlas-benchmark\\folder-000"),
+                    None,
+                    None,
+                    100,
+                    None,
+                )
+                .unwrap();
+                assert!(page.results.len() <= 100);
+                child_page_durations.push(start.elapsed().as_micros());
+            }
+            child_page_durations.sort_unstable();
             eprintln!(
-                "directory totals benchmark rows={target} shallow-depth warm-p95={}ms runs={durations:?}",
-                durations[4]
+                "browse entries={target} shape=90%-wide-10%-32-deep insert={insert_ms}ms initial-aggregate-build={aggregate_build_ms}ms targeted-wide-subtree-rebuild={targeted_subtree_ms}ms targeted-deep-leaf-rebuild={narrow_targeted_subtree_ms}ms full-rebuild={full_rebuild_ms}ms delta-create-p95={}us delta-delete-p95={}us delta-size-p95={}us delta-move-p95={}us largest-directory-aggregate-warm-p95={}us root-map-warm-p95={}us wide-map-warm-p95={}us deep-map-warm-p95={}us wide-page-100-warm-p95={}us",
+                delta_create[4],
+                delta_delete[4],
+                delta_resize[4],
+                delta_move[4],
+                aggregate_durations[4],
+                map_durations[4],
+                nested_map_durations[4],
+                deep_map_durations[4],
+                child_page_durations[4]
             );
         }
     }
