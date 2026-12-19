@@ -24,9 +24,18 @@
 
 ## Running & Testing
 
+The browser opens the Dusk demo. It uses illustrative storage totals, a small
+sample file list and keyword matching for assistant queries. It does not read
+local files or connect to Ollama. The static site can also be served directly
+from `public/site/` or the built `dist/site/` directory. The Tauri app keeps
+its native workspace and file operation safeguards.
+
 ```bash
 # Install frontend dependencies
 npm install
+
+# Open the Dusk browser demo with sample data
+npm run dev -- --open
 
 # Run the full Tauri desktop app in development mode
 npm run tauri dev
@@ -42,3 +51,4 @@ npm run test:ui
 
 # Run the synthetic scale benchmark (100K / 1M / 3M entries)
 cargo test --manifest-path src-tauri/Cargo.toml benchmark_directory_totals_at_plan_scales -- --ignored --nocapture
+```
