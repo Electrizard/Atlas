@@ -1,0 +1,132 @@
+:root {
+  --canvas:#101216; --sidebar:#13161b; --surface:#181b20; --surface-raised:#1c2027;
+  --surface-selected:#23344b; --line:#ffffff17; --line-soft:#ffffff10;
+  --text:#f3f5fa; --text-secondary:#c4cedb; --muted:#a2acbb; --subtle:#929fb2;
+  --accent:#8cbfff; --accent-strong:#acd1ff; --copper:#ecac76;
+  --gutter:clamp(18px,2.25vw,42px);
+  font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;
+  font-variant-numeric:tabular-nums; color:var(--text); background:var(--canvas);
+}
+.app-frame .sidebar {
+  width:clamp(204px,16.7vw,264px); min-width:0; flex:none; position:sticky;
+  top:0; height:100vh; overflow:auto; padding:0 15px 18px; border-color:var(--line);
+}
+.brand-lockup,.topbar { height:80px; flex:none }
+.brand-lockup { margin:0 0 8px; padding:0 8px; gap:10px }
+.brand-name { font-size:23px; font-weight:600; letter-spacing:-.9px }
+.rail-toggle { margin-left:auto; color:var(--muted); padding:7px; cursor:pointer }
+.nav-group { gap:3px; flex:none }
+.nav-item,.nav-item.active { padding:0 12px; border:none; border-radius:8px; color:#b6bfcc; min-width:0 }
+.nav-item > span:nth-child(2) { font-size:14px; font-weight:400; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.nav-item.active { color:#d6e7ff; background:#23344b }
+.nav-item.active::before,.nav-local-tag { display:none }
+.nav-item svg,.stat-label svg { color:#899db7; flex:none }
+.nav-item:hover,.rail-toggle:hover { background:#ffffff0b; color:white }
+.nav-label { color:#8894a6; margin:23px 0 9px; font-size:11px; font-weight:600 }
+.dusk-locations { grid-template-columns:minmax(0,1fr); max-height:26vh; overflow-y:auto }
+.dusk-locations svg,.stat-item:last-child svg { color:var(--copper) }
+.dusk-terrain { flex:1 1 170px; min-height:0; overflow:hidden; margin:8px -15px; display:flex; align-items:end; mask-image:linear-gradient(transparent,#000 36%,#000 84%,transparent) }
+.dusk-terrain svg { width:100%; flex:none; max-height:220px }
+.sidebar-footer { margin-top:12px; padding:16px 8px 0 }
+.local-status { color:var(--muted); font-size:12px }
+.status-dot,.scan-indicator { background:var(--accent); box-shadow:none }
+.is-collapsed .sidebar { width:72px; padding-inline:11px }
+.is-collapsed .sidebar :is(.dusk-brand,.brand-name,.nav-label,.nav-item span,.local-status span+span) { display:none }
+.is-collapsed .nav-item,.is-collapsed .local-status { justify-content:center }
+.is-collapsed .dusk-terrain { visibility:hidden }
+.is-collapsed .dusk-locations { margin-top:15px }
+.app-frame .topbar { padding:0 var(--gutter); border:0; background:#101216f5 }
+.dusk-title { margin:0; font-size:26px; font-weight:550; letter-spacing:-.042em }
+.topbar-tools { gap:14px }
+.search-shell,.dusk-ask,.dusk-files select,.dusk-card .quiet-button {
+  border:1px solid var(--line); border-radius:8px; height:36px; background:#191c22;
+  font-size:13px; color:var(--muted); padding:0 12px; cursor:pointer;
+}
+.search-shell { width:clamp(225px,23vw,365px) }
+.search-shell kbd { font-size:11px; color:var(--muted) }
+.dusk-ask { display:flex; align-items:center; gap:9px; background:#20334e; border-color:#80b3fb42; color:var(--accent-strong) }
+.dusk-ask:hover,.dusk-card .quiet-button:hover,.search-shell:hover { color:white; background:#2d3849 }
+.app-frame .page-content { padding:0 var(--gutter) 32px }
+.page-content > h1,.page-heading-row > div:first-child > h1,.page-content > .eyebrow,.page-heading-row > div:first-child > .eyebrow { display:none }
+.page-intro { color:var(--muted); font-size:13px; margin:0 0 8px }
+.dusk-coverage { margin-bottom:9px; align-items:center }
+.scan-state { font-size:12px; color:var(--muted) }
+.stats-row,.dusk-card,.settings-section,.intelligence-section,.assistant-thread,.treemap-panel,.storage-history {
+  border:1px solid var(--line); background:var(--surface); border-radius:14px; box-shadow:none;
+}
+.stats-row { grid-template-columns:repeat(4,minmax(0,1fr)); margin:0 0 16px; padding:16px 0 }
+.stats-row .stat-item { padding:0 20px; min-height:56px; min-width:0 }
+.stat-label { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:400; letter-spacing:0; color:#b4becc }
+.stat-value { font-size:clamp(21px,2vw,31px); font-weight:500; color:var(--text); letter-spacing:-.04em; line-height:1.2; margin-top:6px }
+.stat-note { display:none }
+.dusk-graphs { display:grid; grid-template-columns:1.6fr 1fr; gap:16px; margin-bottom:16px }
+.dusk-card { padding:20px 22px; min-width:0 }
+.dusk-graphs .dusk-card { display:flex; flex-direction:column; height:clamp(282px,35.5vh,390px) }
+.dusk-head,.dusk-period,.dusk-key button,.dusk-mix,.dusk-files td button,.dusk-empty { display:flex; gap:9px; align-items:center }
+.dusk-head { min-height:30px }
+.dusk-head h2 { color:var(--text); font-size:18px; font-weight:550; letter-spacing:-.028em; margin:0 auto 0 0 }
+.dusk-period { padding:3px; background:#111419; border-radius:8px; gap:2px }
+.dusk-period button { font-size:12px; padding:4px 11px; border-radius:6px; color:var(--muted); cursor:pointer }
+.dusk-period button[aria-pressed=true],.dusk-period button:hover { color:white; background:#323b48 }
+.dusk-empty { justify-content:center; flex:1; color:var(--muted); font-size:13px; min-height:125px; gap:18px }
+.dusk-plot { position:relative; flex:1; margin:15px 5px 6px; cursor:crosshair }
+.dusk-plot svg { width:100%; height:100%; position:absolute; overflow:visible }
+.dusk-cursor { position:absolute; top:0; height:100%; border-left:1px dashed #9fcaff90; pointer-events:none }
+.dusk-cursor b { position:absolute; width:10px; height:10px; background:#96c7ff; border:2px solid #172331; border-radius:50%; box-shadow:0 0 0 4px #82bafa35; transform:translate(-55%,-50%) }
+.dusk-readout { position:absolute; top:0; padding:8px 12px; font-size:14px; background:#10151de8; border:1px solid #aacfff35; border-radius:8px; white-space:nowrap; pointer-events:none }
+.dusk-readout small { display:block; color:#bac7d7; font-size:11px }
+.dusk-caption { font-size:12px; color:var(--muted) }
+.dusk-mix { flex:1; gap:5%; container-type:inline-size; justify-content:center }
+.dusk-dial { position:relative; width:47%; max-width:240px; display:grid; place-items:center }
+.dusk-dial svg { width:100% }
+.dusk-dial circle { cursor:pointer }
+.dusk-dial div { position:absolute; text-align:center; color:#a9b5c5; font-size:12px; pointer-events:none }
+.dusk-dial strong { display:block; font-size:clamp(14px,5cqw,24px); font-weight:500; color:white; letter-spacing:-.03em }
+.dusk-key { flex:1; color:var(--muted); font-size:13px; max-width:225px }
+.dusk-key button { width:100%; color:#c4cedb; padding:9px 0; border-bottom:1px solid var(--line); cursor:pointer }
+.dusk-key i { width:8px; height:8px; border-radius:3px }
+.dusk-key button:hover,.dusk-files tr:hover { background:#ffffff08 }
+.dusk-key b { margin-left:auto; font-weight:500; color:white }
+.dusk-files { padding:18px 0 5px }
+.dusk-files .dusk-head { padding:0 21px 7px }
+.dusk-files table { width:100%; table-layout:fixed; border-collapse:collapse; text-align:left }
+.dusk-files th,.dusk-files td { padding:10px 6px; border-bottom:1px solid var(--line-soft); white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-size:13px; color:#b8c2d0 }
+.dusk-files th { font-size:12px; font-weight:400; color:#929fb2 }
+.dusk-files :is(td,th):first-child { width:33%; padding-left:22px }
+.dusk-files :is(td,th):nth-child(2) { width:17% }
+.dusk-files :is(td,th):last-child { width:95px }
+.dusk-files td button { max-width:100%; color:var(--text); cursor:pointer }
+.dusk-files td button span { overflow:hidden; text-overflow:ellipsis }
+.dusk-files td svg { flex:none }
+.dusk-files td .row-operation-button { color:var(--accent); background:none; height:26px; border:none; font-size:12px }
+.dusk-files .operation-dialog-backdrop { white-space:normal; font-size:14px }
+.dusk-files .operation-dialog button { display:inline-flex }
+.dusk-files > .quiet-button { margin:10px 20px }
+.dusk-details { margin-top:18px; color:var(--muted); font-size:13px }
+.dusk-details summary { cursor:pointer }
+.dusk-details summary:hover,.dusk-files td button:hover { color:var(--accent) }
+.settings-section,.intelligence-section { margin-top:18px; padding:20px }
+.explorer-toolbar,.explorer-table-head,.explorer-row,.assistant-toolbar,.assistant-composer,.assistant-thread,.search-dialog,.operation-dialog {
+  border-color:var(--line); background:var(--surface); color:var(--text-secondary)
+}
+.explorer-toolbar,.assistant-composer,.assistant-thread { border-radius:12px; padding:14px; margin-top:12px }
+.explorer-row,.explorer-table-head { padding-inline:14px; min-height:43px }
+.explorer-row:hover,.intelligence-row:hover { background:#202b39 }
+.explorer-row svg { color:var(--accent) }
+.assistant-welcome { background:radial-gradient(ellipse at 50% 110%,#28446a55,transparent 75%); border-radius:12px }
+.assistant-mark { color:var(--accent) }
+.quiet-button,.primary-button,.root-select { border-radius:8px }
+.app-frame button:focus-visible,.dusk-plot:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+@media(max-width:1160px){
+  .dusk-graphs { grid-template-columns:1.38fr 1fr }
+  .dusk-graphs .dusk-card { padding:15px }
+  .stats-row .stat-item { padding:0 12px }
+  .dusk-head h2 { font-size:16px }
+  .dusk-key button { gap:5px; font-size:12px }
+  .dusk-files :is(td,th):nth-child(3) { display:none }
+}
+@media(max-height:720px){
+  .topbar,.brand-lockup { height:62px }
+  .nav-group .nav-item { height:34px }
+  .dusk-graphs .dusk-card { height:268px }
+}

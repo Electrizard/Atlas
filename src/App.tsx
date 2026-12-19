@@ -9,9 +9,11 @@ import { explorerFolderTarget, invalidateExplorerPagesForScope, invalidateExplor
 import Assistant from "./Assistant";
 import { mergeScanProgress, mergeScanProgressBatch, scanProgressIsStalled } from "./scanProgress";
 import { browseInvalidationAffectsPath, browseScopeKey, canReuseBrowseResult, isLatestBrowseResponse, shouldPollAggregate, shouldRetainCachedBrowseResult, type BrowseInvalidation } from "./browseLifecycle";
+import { DuskDashboard, Terrain } from "./DuskDashboard";
 import "./App.css";
+import "./dusk.css";
 
-type Section = "Overview" | "Explorer" | "Intelligence" | "Assistant" | "Activity" | "Settings";
+type Section = "Storage map" | "Overview" | "Explorer" | "Intelligence" | "Assistant" | "Activity" | "Settings";
 type AppStatus = { appName: string; database: "ready"; schemaVersion: number };
 type SelectedRoot = { rootId: number; canonicalPath: string; contentIndexEnabled: boolean; isActive: boolean };
 type RootExclusion = { exclusionId: number; canonicalPath: string };
@@ -85,7 +87,8 @@ function traceBrowse(event: string, details: Record<string, unknown> = {}) {
 const primaryNavigation: { label: Section; icon: string }[] = [
   { label: "Overview", icon: "grid" },
   { label: "Explorer", icon: "folder" },
-  { label: "Intelligence", icon: "sparkles" },
+  { label: "Storage map", icon: "map" },
+  { label: "Intelligence", icon: "bars" },
   { label: "Assistant", icon: "message" },
 ];
 
@@ -95,6 +98,7 @@ const secondaryNavigation: { label: Section; icon: string }[] = [
 ];
 
 const sectionDetails: Record<Exclude<Section, "Overview">, { eyebrow: string; title: string; description: string }> = {
+  "Storage map": { eyebrow: "STORAGE", title: "Storage map", description: "Explore indexed storage." },
   Explorer: { eyebrow: "YOUR FILES", title: "File explorer", description: "Browse and search the locations you choose to index." },
   Intelligence: { eyebrow: "STORAGE INTELLIGENCE", title: "Understand your storage", description: "Find large files, duplicates, and useful cleanup opportunities with clear explanations." },
   Assistant: { eyebrow: "LOCAL AI", title: "Ask Atlas", description: "Explore your indexed files with a local assistant that keeps you in control." },
@@ -105,6 +109,8 @@ const sectionDetails: Record<Exclude<Section, "Overview">, { eyebrow: string; ti
 function Icon({ name, size = 18 }: { name: string; size?: number }) {
   const common = { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.7, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true as const };
   const paths: Record<string, ReactNode> = {
+    map: <path d="M3 4H21V20H3ZM12 4V20M12 11H21M16 11V20"/>,
+    bars: <path d="M4 20V13M10 20V5M16 20V9M21 20V3"/>,
     grid: <><rect x="3.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="3.5" width="7" height="7" rx="1.5" /><rect x="3.5" y="13.5" width="7" height="7" rx="1.5" /><rect x="13.5" y="13.5" width="7" height="7" rx="1.5" /></>,
     folder: <><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M3.5 10h17" /></>,
     file: <><path d="M7 3.5h7l4 4v13H7a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2Z" /><path d="M14 3.5v4h4M8.5 12h7M8.5 15.5h7" /></>,
@@ -123,6 +129,13 @@ function Icon({ name, size = 18 }: { name: string; size?: number }) {
 }
 
 function App() {
+  const [collapsed, setCollapsed] = useState(() => window.innerWidth < 960);
+  const [locations, setLocations] = useState<SelectedRoot[]>([]);
+  const [locationRevision, setLocationRevision] = useState(0);
+  const onLocations = useCallback((roots: SelectedRoot[]) => {
+    setLocations(roots.filter(root => root.isActive));
+    setLocationRevision(previous => previous + 1);
+  }, []);
   const [section, setSection] = useState<Section>("Overview");
   const [explorerVisited, setExplorerVisited] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -202,53 +215,62 @@ function App() {
   }, []);
 
   return (
-    <div className="app-frame">
+    <div className={collapsed ? "app-frame is-collapsed" : "app-frame"}>
       <aside className="sidebar">
         <div className="brand-lockup">
-          <div className="brand-mark" aria-hidden="true"><span /><span /><span /></div>
-          <div><div className="brand-name">atlas</div><div className="brand-caption">STORAGE WORKSPACE</div></div>
+
+          <svg className="dusk-brand" width="32" height="32" viewBox="0 0 30 30" aria-hidden="true">
+            <path fill="#aecaff" d="M1 26 13 3h5L7 26z"/><path fill="#eef3ff" d="M12 26 20 10l9 16h-6l-3-6-3 6z"/>
+          </svg><span className="brand-name">Atlas</span>
+          <button className="rail-toggle" aria-label="Toggle sidebar" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M3 4H21V20H3ZM9 4V20"/></svg>
+          </button>
         </div>
-        <div className="nav-label">WORKSPACE</div>
         <nav className="nav-group" aria-label="Workspace">
-          {primaryNavigation.map((item) => <NavItem key={item.label} {...item} active={section === item.label} onClick={() => navigateSection(item.label)} />)}
+          {[...primaryNavigation, secondaryNavigation[0]].map((item) => <NavItem key={item.label} {...item} active={section === item.label} onClick={() => navigateSection(item.label)} />)}
         </nav>
-        <div className="nav-spacer" />
-        <div className="nav-label">APPLICATION</div>
+        <div className="nav-label">LOCATIONS</div>
+        <nav className="nav-group dusk-locations" aria-label="Indexed locations">
+          {locations.map(root => <button key={root.rootId} title={root.canonicalPath} className="nav-item" onClick={() => {
+            setExplorerTarget({ rootId: root.rootId, path: root.canonicalPath }); navigateSection("Explorer");
+          }}><Icon name="folder" size={17}/><span>{root.canonicalPath.split(/[\\/]/).filter(Boolean).pop() || root.canonicalPath}</span></button>)}
+          {!locations.length && <button title="Choose folders" className="nav-item" onClick={() => navigateSection("Settings")}><Icon name="plus" size={17}/><span>Choose folders</span></button>}
+        </nav>
+        <Terrain />
         <nav className="nav-group" aria-label="Application">
-          {secondaryNavigation.map((item) => <NavItem key={item.label} {...item} active={section === item.label} onClick={() => navigateSection(item.label)} />)}
+          {secondaryNavigation.slice(1).map((item) => <NavItem key={item.label} {...item} active={section === item.label} onClick={() => navigateSection(item.label)} />)}
         </nav>
         <div className="sidebar-footer">
           <div className="local-status"><span className="status-dot" /><span>{backendError ? "Database unavailable" : status ? "Local database ready" : "Local-first by design"}</span></div>
-          <div className="version-label">ATLAS <span>·</span> FOUNDATION</div>
         </div>
       </aside>
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumbs"><span>Atlas</span><Icon name="chevron" size={14} /><strong>{section}</strong></div>
+          <h1 className="dusk-title">{section}</h1>
           <div className="topbar-tools">
             <button className="search-shell" onClick={() => setSearchOpen(true)} aria-label="Search indexed files">
-              <Icon name="search" size={16} /><span>Global search</span><kbd>Ctrl K</kbd>
+              <Icon name="search" size={16} /><span>Search files</span><kbd>Ctrl K</kbd>
             </button>
-            <div className="profile-mark" aria-label="Atlas local workspace">A</div>
+            <button className="dusk-ask" onClick={() => navigateSection("Assistant")}><Icon name="sparkles" size={16}/>Ask Atlas</button>
           </div>
         </header>
 
         {searchOpen && <SearchPanel onClose={closeSearch} onOpenResult={(result) => { setExplorerTarget({ rootId: result.rootId, path: parentPath(result.canonicalPath), highlight: result.canonicalPath }); navigateSection("Explorer"); closeSearch(); }} />}
-        <div hidden={section !== "Overview"}>
-          <Overview active={section === "Overview"} isRootScanning={isRootScanning} status={status} backendError={backendError} browseTarget={explorerTarget} onBrowseTargetChange={setExplorerTarget} onOpenSettings={() => navigateSection("Settings")} onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); navigateSection("Explorer"); }} />
+        <div hidden={section !== "Overview" && section !== "Storage map"}>
+          <Overview active={section === "Overview" || section === "Storage map"} mapOnly={section === "Storage map"} onSearch={() => setSearchOpen(true)} onRoots={setLocations} locationRevision={locationRevision} isRootScanning={isRootScanning} status={status} backendError={backendError} browseTarget={explorerTarget} onBrowseTargetChange={setExplorerTarget} onOpenSettings={() => navigateSection("Settings")} onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); navigateSection("Explorer"); }} />
         </div>
         {explorerVisited && <div hidden={section !== "Explorer"}>
           <Explorer active={section === "Explorer"} isRootScanning={isRootScanning} target={explorerTarget} onTargetChange={setExplorerTarget} />
         </div>}
-        {section === "Intelligence" ? <Intelligence onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); navigateSection("Explorer"); }} /> : section === "Assistant" ? <Assistant onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); navigateSection("Explorer"); }} renderAction={(entryId,name,rootId,rootPath,entryKind)=><OperationActions entryId={entryId} name={name} rootId={rootId} rootPath={rootPath} entryKind={entryKind} onComplete={()=>{}} />} /> : section === "Activity" ? <Activity /> : section === "Settings" ? <Settings /> : section === "Overview" || section === "Explorer" ? null : <Placeholder section={section} />}
+        {section === "Intelligence" ? <Intelligence onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); navigateSection("Explorer"); }} /> : section === "Assistant" ? <Assistant onOpenExplorer={(rootId, path, highlight) => { setExplorerTarget({ rootId, path, highlight }); navigateSection("Explorer"); }} renderAction={(entryId,name,rootId,rootPath,entryKind)=><OperationActions entryId={entryId} name={name} rootId={rootId} rootPath={rootPath} entryKind={entryKind} onComplete={()=>{}} />} /> : section === "Activity" ? <Activity /> : section === "Settings" ? <Settings onLocations={onLocations} /> : section === "Storage map" || section === "Overview" || section === "Explorer" ? null : <Placeholder section={section} />}
       </main>
     </div>
   );
 }
 
 function NavItem({ label, icon, active, onClick }: { label: Section; icon: string; active: boolean; onClick: () => void }) {
-  return <button className={`nav-item${active ? " active" : ""}`} onClick={onClick} aria-current={active ? "page" : undefined}>
+  return <button title={label} aria-label={label} className={`nav-item${active ? " active" : ""}`} onClick={onClick} aria-current={active ? "page" : undefined}>
     <Icon name={icon} size={17} /><span>{label}</span>{label === "Assistant" && <span className="nav-local-tag">LOCAL</span>}
   </button>;
 }
@@ -356,7 +378,7 @@ function formatBytes(bytes: number): string {
 
 function parentPath(path: string) { const index = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")); return index > 2 ? path.slice(0, index) : path; }
 
-function Overview({ active, isRootScanning, status, backendError, browseTarget, onBrowseTargetChange, onOpenSettings, onOpenExplorer }: { active: boolean; isRootScanning: (rootId: number) => boolean; status: AppStatus | null; backendError: boolean; browseTarget: { rootId: number; path: string; highlight?: string } | null; onBrowseTargetChange: (target: { rootId: number; path: string; highlight?: string }) => void; onOpenSettings: () => void; onOpenExplorer: (rootId: number, path: string, highlight?: string) => void }) {
+function Overview({ mapOnly, onRoots, onSearch, locationRevision, active, isRootScanning, status, backendError, browseTarget, onBrowseTargetChange, onOpenSettings, onOpenExplorer }: { mapOnly: boolean; onRoots: (roots: SelectedRoot[]) => void; onSearch: () => void; locationRevision: number; active: boolean; isRootScanning: (rootId: number) => boolean; status: AppStatus | null; backendError: boolean; browseTarget: { rootId: number; path: string; highlight?: string } | null; onBrowseTargetChange: (target: { rootId: number; path: string; highlight?: string }) => void; onOpenSettings: () => void; onOpenExplorer: (rootId: number, path: string, highlight?: string) => void }) {
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -384,6 +406,7 @@ function Overview({ active, isRootScanning, status, backendError, browseTarget, 
     try {
       const value = await invoke<DashboardSnapshot>("get_dashboard_snapshot");
       setSnapshot(value);
+      onRoots(value.roots.filter(root => root.isActive));
       initialSnapshot.current = false;
       dashboardNeedsRefresh.current = false;
       setError(null);
@@ -394,6 +417,7 @@ function Overview({ active, isRootScanning, status, backendError, browseTarget, 
     } finally { setLoading(false); setRefreshing(false); }
   }, []);
   useEffect(() => { traceBrowse("component.mount", { component: "Overview" }); return () => traceBrowse("component.unmount", { component: "Overview" }); }, []);
+  useEffect(() => { if (locationRevision) dashboardNeedsRefresh.current = true; }, [locationRevision]);
   useEffect(() => { if (active && initialSnapshot.current) void load("initial-overview"); }, [active, load]);
   useEffect(() => {
     if (!active || !dashboardNeedsRefresh.current || initialSnapshot.current) return;
@@ -410,8 +434,7 @@ function Overview({ active, isRootScanning, status, backendError, browseTarget, 
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<{ rootId: number; state: string }>("atlas://scan-progress", (event) => {
-      if (["completed", "partial", "cancelled", "failed"].includes(event.payload.state)
-        && (mapRootId === null || mapRootId === event.payload.rootId)) {
+      if (["completed", "partial", "cancelled", "failed"].includes(event.payload.state)) {
         setMapRevision((revision) => revision + 1);
         dashboardNeedsRefresh.current = true;
         if (active) void load("scan-terminal-event");
@@ -509,23 +532,30 @@ function Overview({ active, isRootScanning, status, backendError, browseTarget, 
     else onOpenExplorer(target.rootId, target.path, target.highlight);
   };
   return <div className="page-content">
-    <div className="page-heading-row">
-      <div><div className="eyebrow">STORAGE OVERVIEW <span style={{ color: "var(--subtle)", padding: "0 7px" }}>/</span> THIS PC</div><h1>Your storage, in focus.</h1><p className="page-intro">A clear view of the locations you choose to index.</p>{refreshing && <span className="browse-refreshing" aria-live="polite">Refreshing overview…</span>}</div>
+    <div className="page-heading-row dusk-coverage">
+      {refreshing && <span className="browse-refreshing" aria-live="polite">Refreshing overview…</span>}
       <div className={`scan-state${error || backendError ? " is-error" : coverageIncomplete ? " is-partial" : ""}`}><span className="scan-indicator" />{error || backendError ? "Database unavailable" : loading || !status ? "Connecting to local database" : roots.length === 0 ? "No locations selected" : scanned ? coverageIncomplete ? "Partial index coverage" : "Index coverage complete" : "Ready for first scan"}</div>
     </div>
 
     {snapshot?.aggregateState === "stale" && <div className="browse-freshness-note">Showing the last indexed totals. This selected location may need a scan to reconcile filesystem changes.</div>}
 
+    {!mapOnly && <>
     <div className="stats-row" aria-label="Storage statistics">
       <Stat label="Indexed storage" value={loading || snapshot?.aggregateState === "building" ? "…" : scanned ? formatBytes(snapshot?.indexedBytes ?? 0) : "—"} note={scanned ? "Present indexed files" : "Available after your first scan"} />
-      <Stat label="Files indexed" value={loading || snapshot?.aggregateState === "building" ? "…" : scanned ? (snapshot?.fileCount ?? 0).toLocaleString() : "—"} note={`${(snapshot?.directoryCount ?? 0).toLocaleString()} indexed folders`} />
+      <Stat label="Files" value={loading || snapshot?.aggregateState === "building" ? "…" : scanned ? (snapshot?.fileCount ?? 0).toLocaleString() : "—"} note={`${(snapshot?.directoryCount ?? 0).toLocaleString()} indexed folders`} />
+      <Stat label="Folders" value={loading || snapshot?.aggregateState === "building" ? "…" : scanned ? (snapshot?.directoryCount ?? 0).toLocaleString() : "—"} note="Indexed folders" />
       <Stat label="Largest file" value={loading ? "…" : scanned && snapshot?.largestFile ? formatBytes(snapshot.largestFile.sizeBytes ?? 0) : scanned ? "None" : "—"} note={snapshot?.largestFile?.name ?? (scanned ? "No files indexed" : "No file data yet")} />
     </div>
-    <StorageHistorySummary />
+    <DuskDashboard revision={snapshot} format={formatBytes} hasRoots={roots.length > 0}
+      settings={onOpenSettings} search={onSearch}
+      explore={file => onOpenExplorer(file.rootId, parentPath(file.canonicalPath), file.canonicalPath)}
+      actions={file => <OperationActions entryId={file.entryId} name={file.name} rootId={file.rootId} rootPath={file.rootPath} entryKind="file" onComplete={() => void load("recent-file-operation")} />} />
+    <details className="dusk-details"><summary>Detailed storage history by location</summary><StorageHistorySummary /></details>
+    </>}
 
     {error && <div className="dashboard-error" role="alert">{error}<button className="quiet-button" onClick={() => void load("retry")}>Retry</button></div>}
 
-    <section className="map-section" aria-labelledby="storage-map-title">
+    {mapOnly && <section className="map-section" aria-labelledby="storage-map-title">
       <div className="section-heading"><div><h2 id="storage-map-title">Storage map</h2><p>Tile area reflects indexed file size. Select a folder tile to explore its contents.</p>{visibleMap?.aggregateState === "stale" && <p className="browse-freshness-note">Showing cached totals from the indexed filesystem state; Atlas will refresh them after reconciliation.</p>}{visibleMap?.aggregateState === "building" && <p className="browse-freshness-note">Folder totals are being prepared in the background; navigation remains available.</p>}{visibleMap && !visibleMap.coverageComplete && visibleMap.aggregateState !== "building" && <p className="browse-freshness-note">Indexed totals may omit inaccessible or not-yet-indexed files.</p>}</div>{roots.length > 1 ? <select className="root-select" value={selectedRoot?.rootId ?? ""} onChange={(event) => chooseMapRoot(Number(event.target.value))} aria-label="Storage map location">{roots.map((root) => <option key={root.rootId} value={root.rootId}>{root.canonicalPath}</option>)}</select> : <div className="map-note"><Icon name="drive" size={15} />{visibleMap ? `${visibleMap.fileCount.toLocaleString()} files · ${formatBytes(visibleMap.totalBytes)}` : mapRefreshing ? "Refreshing map" : "Loading index"}</div>}</div>
       <div className="treemap-panel">
         {visibleMap && visibleMap.aggregateState !== "building" && visibleMap.totalBytes > 0 ? <TreemapView map={visibleMap} rootPath={roots.find(root=>root.rootId===visibleMap.rootId)?.canonicalPath ?? ""} onChoose={drill} onOperationComplete={() => { setMapRevision((revision) => revision + 1); void load("operation-complete"); }} /> : <div className="empty-treemap" aria-label="No indexed file data">
@@ -539,7 +569,7 @@ function Overview({ active, isRootScanning, status, backendError, browseTarget, 
         </div>}
         {visibleMap && visibleMap.totalBytes > 0 && <div className="map-legend"><span>{directoryPath}</span>{mapRefreshing && <span className="browse-refreshing" aria-live="polite">Refreshing map…</span>}<button className="quiet-button" onClick={() => { const root = roots.find((value) => value.rootId === selectedRoot?.rootId); if (root) { setMapPath(root.canonicalPath); onBrowseTargetChange({ rootId: root.rootId, path: root.canonicalPath }); } }}>Reset map</button><button className="quiet-button" onClick={() => { const root = roots.find((value) => value.rootId === selectedRoot?.rootId); if (root) onOpenExplorer(root.rootId, directoryPath); }}>Open in Explorer</button></div>}
       </div>
-    </section>
+    </section>}
 
     <section className="locations-section" aria-labelledby="locations-title">
       <div className="locations-heading"><h2 id="locations-title">Indexed locations</h2><span className="location-count">{roots.length}</span></div>
@@ -552,11 +582,11 @@ function Overview({ active, isRootScanning, status, backendError, browseTarget, 
 }
 
 function Stat({ label, value, note }: { label: string; value: string; note: string }) {
-  return <div className="stat-item"><div className="stat-label">{label}</div><div className={`stat-value${value === "—" ? " pending" : ""}`}>{value}</div><div className="stat-note">{note}</div></div>;
+  return <div className="stat-item" title={note}><div className="stat-label"><Icon size={16} name={label === "Files" ? "file" : label === "Folders" ? "folder" : label === "Largest file" ? "bars" : "drive"}/>{label}</div><div className={`stat-value${value === "—" ? " pending" : ""}`}>{value}</div><div className="stat-note">{note}</div></div>;
 }
 
 function TreemapView({ map, rootPath, onChoose, onOperationComplete }: { map: TreemapSummary; rootPath:string; onChoose: (item: TreemapItem) => void; onOperationComplete: () => void }) {
-  const colors: Record<string, string> = { Documents: "#cf815f", Images: "#cb6c78", Video: "#9b6ad0", Audio: "#4ba5b0", Archives: "#c69a4d", Code: "#568cca", "Other files": "#768b53", directory: "#497d9b", other: "#68737e" };
+  const colors: Record<string, string> = { Documents: "#71604f", Images: "#486b8a", Video: "#365d90", Audio: "#48668d", Archives: "#865933", Code: "#3e6685", "Other files": "#525e71", directory: "#385376", other: "#475467" };
   const tiles = layoutTreemapItems(map.items, 1000, 360);
   return <><div className="real-treemap" role="group" aria-label="Storage treemap. Tile area is proportional to indexed bytes.">
     {tiles.map(({ item, rect, compact }) => {
@@ -768,7 +798,7 @@ function OperationDialog({entryId,name,rootId,rootPath,entryKind,ids,bulk,onComp
     {error&&<div className="dashboard-error" role="alert">{error}</div>}</section></div>;
 }
 
-function Settings() {
+function Settings({ onLocations }: { onLocations: (roots: SelectedRoot[]) => void }) {
   const [roots, setRoots] = useState<SelectedRoot[]>([]);
   const [exclusions, setExclusions] = useState<Record<number, RootExclusion[]>>({});
   const [scanStatuses, setScanStatuses] = useState<Record<number, ScanStatus | null>>({});
@@ -782,6 +812,7 @@ function Settings() {
   async function loadRoots() {
     const selected = await invoke<SelectedRoot[]>("get_selected_roots");
     setRoots(selected);
+    onLocations(selected);
     const pairs = await Promise.all(selected.map(async (root) => [root.rootId, await invoke<RootExclusion[]>("get_root_exclusions", { rootId: root.rootId })] as const));
     setExclusions(Object.fromEntries(pairs));
     const statuses = await Promise.all(selected.map(async (root) => [root.rootId, await invoke<ScanStatus | null>("get_root_scan_status", { rootId: root.rootId })] as const));

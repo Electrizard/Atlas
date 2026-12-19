@@ -27,8 +27,13 @@
 The browser opens the Dusk demo. It uses illustrative storage totals, a small
 sample file list and keyword matching for assistant queries. It does not read
 local files or connect to Ollama. The static site can also be served directly
-from `public/site/` or the built `dist/site/` directory. The Tauri app keeps
-its native workspace and file operation safeguards.
+from `public/site/` or the built `dist/site/` directory.
+
+`npm run tauri dev` launches the Dusk desktop workspace with the native index
+and file operation safeguards. Overview shows the latest 30 storage samples
+within the chosen period and groups up to 30 recently modified files by size.
+The separate Storage map view explores the selected location. With a fresh
+index, choose a location in Settings and run a metadata scan to populate it.
 
 ```bash
 # Install frontend dependencies
