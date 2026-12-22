@@ -1158,6 +1158,15 @@ pub(crate) fn resolve_dirty(
     let mut db = database.lock().map_err(|_| {
         "Atlas could not resolve the watcher dirty scope: database is unavailable.".to_string()
     })?;
+    resolve_dirty_connection(&mut db, root_id, key, watermark)
+}
+
+pub(crate) fn resolve_dirty_connection(
+    db: &mut Connection,
+    root_id: i64,
+    key: &str,
+    watermark: i64,
+) -> Result<(), String> {
     let tx = db
         .transaction()
         .map_err(|_| "Atlas could not start watcher dirty-scope reconciliation.".to_string())?;

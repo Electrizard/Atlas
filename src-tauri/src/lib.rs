@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -30,6 +30,22 @@ struct AppDatabase {
     connection: Result<Arc<Mutex<Connection>>, String>,
     database_path: PathBuf,
     aggregate_rebuilds: Arc<Mutex<AggregateRebuildState>>,
+    active_previews: Arc<AtomicUsize>,
+}
+
+struct ActivePreviewGuard(Arc<AtomicUsize>);
+
+impl ActivePreviewGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for ActivePreviewGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
@@ -48,6 +64,9 @@ struct ActiveScan {
 
 #[derive(Default)]
 struct DuplicateTasks(Arc<Mutex<Option<ActiveDuplicateAnalysis>>>);
+
+#[derive(Default)]
+struct OperationPreviewTasks(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
 #[derive(Default)]
 struct AiTasks(Arc<Mutex<Option<ActiveAiTask>>>);
@@ -82,6 +101,9 @@ fn initialize_database(app_data_dir: PathBuf) -> Result<Connection, String> {
         .map_err(|_| "Atlas could not open its local database.".to_string())?;
     perf_trace("startup.database_open", open_started, serde_json::json!({}));
     let wal_started = Instant::now();
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|_| "Atlas could not configure its local database.".to_string())?;
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(|_| "Atlas could not configure its local database.".to_string())?;
@@ -167,6 +189,9 @@ fn lock_database(database: &AppDatabase) -> Result<MutexGuard<'_, Connection>, S
 }
 
 fn schedule_directory_usage_rebuild(database: &AppDatabase, root_id: i64) -> Result<(), String> {
+    if database.active_previews.load(Ordering::Acquire) > 0 {
+        return Ok(());
+    }
     let (ready, active): (bool, bool) = {
         let connection = lock_database(database)?;
         connection
@@ -200,8 +225,12 @@ fn schedule_directory_usage_rebuild(database: &AppDatabase, root_id: i64) -> Res
     }
     let path = database.database_path.clone();
     let tasks = database.aggregate_rebuilds.clone();
+    let active_previews = database.active_previews.clone();
     std::thread::spawn(move || {
         let result = (|| {
+            if active_previews.load(Ordering::Acquire) > 0 {
+                return Ok(false);
+            }
             let mut connection = Connection::open(path)
                 .map_err(|_| "Could not open the local database for aggregate repair.")?;
             connection
@@ -638,29 +667,93 @@ fn search_entries(
 
 #[tauri::command]
 async fn preview_file_operation(
+    request_id: String,
     request: operations::OperationRequest,
     database: State<'_, AppDatabase>,
+    tasks: State<'_, OperationPreviewTasks>,
 ) -> Result<operations::OperationPreview, String> {
+    let request_started = Instant::now();
+    if request_id.is_empty()
+        || request_id.len() > 80
+        || !request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("Atlas could not prepare this file operation because its request identifier is invalid.".into());
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let mut registry = tasks.0.lock().map_err(|_| {
+            "Atlas's operation preview manager is temporarily unavailable.".to_string()
+        })?;
+        if registry.contains_key(&request_id) {
+            return Err("This file-operation preview is already being prepared.".into());
+        }
+        registry.insert(request_id.clone(), cancelled.clone());
+    }
     let database = database.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let _preview_guard = ActivePreviewGuard::enter(&database.active_previews);
+    let task_cancelled = cancelled.clone();
+    let task_request_id = request_id.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        const RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(25);
+        let deadline = Instant::now() + RECONCILIATION_TIMEOUT;
         let connection = database.connection.as_ref().map_err(Clone::clone)?.clone();
-        let scopes = {
-            let connection = lock_database(&database)?;
-            operations::required_reconciliation_scopes(&connection, &request)?
-        };
+        let dirty_lookup_started = Instant::now();
+        let lock_started = Instant::now();
+        let connection_guard = lock_preview_database(&connection, &task_cancelled, deadline)?;
+        perf_trace("operation_preview.dirty_scope_database_lock", lock_started, serde_json::json!({
+            "requestId": task_request_id,
+            "entryIds": request.entry_ids
+        }));
+        let scopes = operations::required_reconciliation_scopes(&connection_guard, &request)?;
+        drop(connection_guard);
+        perf_trace("operation_preview.dirty_scope_lookup", dirty_lookup_started, serde_json::json!({
+            "requestId": task_request_id,
+            "scopes": scopes.iter().map(|(root_id, path)| serde_json::json!({"rootId": root_id, "path": path})).collect::<Vec<_>>()
+        }));
         let mut proofs = Vec::with_capacity(scopes.len());
         for (root_id, scope_path) in scopes {
-            let refresh =
-                scanner::run_targeted_refresh(&connection, root_id, Path::new(&scope_path))
-                    .map_err(|error| {
-                        format!("Atlas could not safely reconcile the affected folder. {error}")
-                    })?;
-            monitor::resolve_dirty(
+            if task_cancelled.load(Ordering::Acquire) {
+                return Err(
+                    "File-operation preview was cancelled. No operation was performed.".into(),
+                );
+            }
+            let refresh = scanner::run_targeted_refresh_bounded(
                 &connection,
+                root_id,
+                Path::new(&scope_path),
+                &task_cancelled,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(|error| {
+                format!("Atlas could not safely reconcile the affected folder. {error}")
+            })?;
+            if task_cancelled.load(Ordering::Acquire) {
+                return Err(
+                    "File-operation preview was cancelled. No operation was performed.".into(),
+                );
+            }
+            let resolve_lock_started = Instant::now();
+            let mut db = lock_preview_database(&connection, &task_cancelled, deadline)?;
+            perf_trace("operation_preview.reconcile_completion_database_lock", resolve_lock_started, serde_json::json!({
+                "rootId": root_id,
+                "scope": refresh.scope_path_key.clone()
+            }));
+            let resolve_started = Instant::now();
+            monitor::resolve_dirty_connection(
+                &mut db,
                 root_id,
                 &refresh.scope_path_key,
                 refresh.dirty_scope_watermark,
             )?;
+            perf_trace("operation_preview.reconcile_completion_database_update", resolve_started, serde_json::json!({
+                "rootId": root_id,
+                "scope": refresh.scope_path_key.clone(),
+                "scanId": refresh.scan_id,
+                "entries": refresh.entries_seen
+            }));
+            drop(db);
             proofs.push(operations::OperationScopeProof {
                 root_id,
                 scope_path_key: refresh.scope_path_key,
@@ -668,13 +761,79 @@ async fn preview_file_operation(
                 dirty_scope_watermark: refresh.dirty_scope_watermark,
             });
         }
-        let mut connection = connection
-            .lock()
-            .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
-        operations::create_preview_with_reconciled_scopes(&mut connection, request, proofs)
+        if task_cancelled.load(Ordering::Acquire) {
+            return Err("File-operation preview was cancelled. No operation was performed.".into());
+        }
+        let preview_started = Instant::now();
+        let result = operations::create_preview_with_reconciled_scopes_controlled(
+            &connection,
+            request,
+            proofs,
+            &task_cancelled,
+            deadline,
+        );
+        perf_trace("operation_preview.generation", preview_started, serde_json::json!({
+            "requestId": task_request_id,
+            "success": result.is_ok()
+        }));
+        result
     })
     .await
-    .map_err(|_| "Atlas could not prepare a safe file operation.".to_string())?
+    .map_err(|_| "Atlas could not prepare a safe file operation.".to_string());
+    if let Ok(mut registry) = tasks.0.lock() {
+        registry.remove(&request_id);
+    }
+    let result = joined.and_then(|inner| inner);
+    perf_trace(
+        "operation_preview.total",
+        request_started,
+        serde_json::json!({
+            "requestId": request_id,
+            "success": result.is_ok()
+        }),
+    );
+    result
+}
+
+fn lock_preview_database<'a>(
+    connection: &'a Mutex<Connection>,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<MutexGuard<'a, Connection>, String> {
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("File-operation preview was cancelled. No operation was performed.".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Preparing the exact preview exceeded its time limit while waiting for the local index. The index was not changed and no operation was performed.".into());
+        }
+        match connection.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err("Atlas's local database is temporarily unavailable.".into());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn cancel_file_operation_preview(
+    request_id: String,
+    tasks: State<'_, OperationPreviewTasks>,
+) -> Result<bool, String> {
+    let registry = tasks
+        .0
+        .lock()
+        .map_err(|_| "Atlas's operation preview manager is temporarily unavailable.".to_string())?;
+    if let Some(cancelled) = registry.get(&request_id) {
+        cancelled.store(true, Ordering::Release);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[tauri::command]
@@ -1407,9 +1566,11 @@ pub fn run() {
                 connection: database_state,
                 database_path,
                 aggregate_rebuilds: Arc::new(Mutex::new(AggregateRebuildState::default())),
+                active_previews: Arc::new(AtomicUsize::new(0)),
             });
             app.manage(ScanTasks::default());
             app.manage(DuplicateTasks::default());
+            app.manage(OperationPreviewTasks::default());
             app.manage(AiTasks::default());
             app.manage(monitors);
             perf_trace(
@@ -1449,6 +1610,7 @@ pub fn run() {
             get_empty_directories,
             search_entries,
             preview_file_operation,
+            cancel_file_operation_preview,
             preview_operation_undo,
             execute_file_operation,
             #[cfg(windows)]
@@ -1470,8 +1632,13 @@ pub fn run() {
 
 #[cfg(test)]
 mod startup_tests {
-    use super::initialize_database;
-    use std::{fs, path::PathBuf, time::SystemTime};
+    use super::{initialize_database, lock_preview_database};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{Mutex, atomic::AtomicBool},
+        time::{Duration, Instant, SystemTime},
+    };
 
     struct TemporaryDatabaseDirectory(PathBuf);
 
@@ -1510,5 +1677,29 @@ mod startup_tests {
         assert_eq!(version, 12);
         assert_eq!(integrity, "ok");
         assert_eq!(roots, 0);
+    }
+
+    #[test]
+    fn preview_database_lock_observes_cancellation_and_deadline() {
+        let connection = Mutex::new(rusqlite::Connection::open_in_memory().unwrap());
+        let _held = connection.lock().unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let cancellation = lock_preview_database(
+            &connection,
+            &cancelled,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(cancellation.contains("cancelled"));
+
+        let not_cancelled = AtomicBool::new(false);
+        let deadline = lock_preview_database(
+            &connection,
+            &not_cancelled,
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert!(deadline.contains("time limit"));
     }
 }

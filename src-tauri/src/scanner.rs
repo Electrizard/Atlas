@@ -4,7 +4,7 @@ use std::{
     path::Path,
     ptr,
     sync::{
-        Mutex,
+        Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -409,11 +409,45 @@ pub fn run_targeted_refresh(
     root_id: i64,
     requested_path: &Path,
 ) -> Result<TargetedRefreshResult, String> {
+    run_targeted_refresh_controlled(connection, root_id, requested_path, None)
+}
+
+/// Operation previews use a deadline and cancellation token so a stale-scope refresh cannot
+/// leave the review dialog waiting indefinitely. Failed/cancelled scans retain dirty scopes.
+pub fn run_targeted_refresh_bounded(
+    connection: &Mutex<Connection>,
+    root_id: i64,
+    requested_path: &Path,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> Result<TargetedRefreshResult, String> {
+    run_targeted_refresh_controlled(
+        connection,
+        root_id,
+        requested_path,
+        Some((cancelled, Instant::now() + timeout)),
+    )
+}
+
+fn run_targeted_refresh_controlled(
+    connection: &Mutex<Connection>,
+    root_id: i64,
+    requested_path: &Path,
+    control: Option<(&AtomicBool, Instant)>,
+) -> Result<TargetedRefreshResult, String> {
+    let refresh_started = Instant::now();
     const TARGET_LIMIT: usize = 10_000;
     let (root_path, exclusions, scan_id, scope_key, dirty_scope_watermark) = {
-        let mut db = connection
-            .lock()
-            .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
+        let lock_started = Instant::now();
+        let mut db = lock_targeted_connection(connection, control)?;
+        crate::perf_trace(
+            "operation_preview.reconcile_database_lock",
+            lock_started,
+            serde_json::json!({
+                "rootId": root_id,
+                "scope": requested_path.to_string_lossy()
+            }),
+        );
         let root = repository::list_selected_roots(&db)
             .map_err(|_| "Atlas could not read the selected location.".to_string())?
             .into_iter()
@@ -479,17 +513,48 @@ pub fn run_targeted_refresh(
             .collect::<Vec<_>>();
         let mut batch = Vec::with_capacity(WRITE_BATCH_SIZE);
         let mut count = 0usize;
-        for next in WalkDir::new(&scope)
+        let enumeration_started = Instant::now();
+        let mut metadata_elapsed = Duration::ZERO;
+        let mut walker = WalkDir::new(&scope)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|entry| !is_excluded(entry.path(), &exclusion_keys))
-        {
+            .filter_entry(|entry| !is_excluded(entry.path(), &exclusion_keys));
+        loop {
+            check_refresh_control(control)?;
+            let walk_started = Instant::now();
+            let Some(next) = walker.next() else { break };
+            let walk_elapsed = walk_started.elapsed();
             let entry=next.map_err(|_|"A changed subtree could not be completely enumerated; no stale entries were removed.".to_string())?;
+            if walk_elapsed >= Duration::from_millis(500) {
+                crate::perf_trace(
+                    "operation_preview.reconcile_slow_enumeration_step",
+                    walk_started,
+                    serde_json::json!({
+                        "rootId": root_id,
+                        "scope": scope.to_string_lossy(),
+                        "entryPath": entry.path().to_string_lossy()
+                    }),
+                );
+            }
+            let metadata_started = Instant::now();
             let metadata=std::fs::symlink_metadata(entry.path()).map_err(|_|"A changed subtree item disappeared during refresh; no stale entries were removed.".to_string())?;
             if metadata.file_type().is_symlink() || is_reparse(&metadata) {
                 return Err("A changed subtree contains a link or reparse point; no stale entries were removed.".into());
             }
             let item = metadata_for_path(entry.path(), &metadata, &root, metadata.is_dir())?;
+            let item_metadata_elapsed = metadata_started.elapsed();
+            metadata_elapsed += item_metadata_elapsed;
+            if item_metadata_elapsed >= Duration::from_millis(500) {
+                crate::perf_trace(
+                    "operation_preview.reconcile_slow_metadata",
+                    metadata_started,
+                    serde_json::json!({
+                        "rootId": root_id,
+                        "scope": scope.to_string_lossy(),
+                        "entryPath": entry.path().to_string_lossy()
+                    }),
+                );
+            }
             if item.entry_kind == EntryKind::Directory {
                 progress.directories_discovered += 1;
             }
@@ -504,51 +569,165 @@ pub fn run_targeted_refresh(
             }
             batch.push(item);
             if batch.len() >= WRITE_BATCH_SIZE {
-                let mut db = connection.lock().map_err(|_| {
-                    "Atlas's local database is temporarily unavailable.".to_string()
-                })?;
+                check_refresh_control(control)?;
+                let db_lock_started = Instant::now();
+                let mut db = lock_targeted_connection(connection, control)?;
+                let db_lock_ms = db_lock_started.elapsed().as_secs_f64() * 1000.0;
+                let db_update_started = Instant::now();
                 repository::upsert_entries(&mut db, scan_id, &batch)
                     .map_err(|_| "Atlas could not update the changed subtree index.".to_string())?;
+                crate::perf_trace(
+                    "operation_preview.reconcile_database_batch",
+                    db_update_started,
+                    serde_json::json!({
+                        "rootId": root_id,
+                        "scope": scope.to_string_lossy(),
+                        "batchEntries": batch.len(),
+                        "lockWaitMs": db_lock_ms
+                    }),
+                );
                 batch.clear();
                 repository::update_scan_progress(&db, scan_id, progress)
                     .map_err(|_| "Atlas could not save targeted-refresh progress.".to_string())?;
             }
         }
+        crate::perf_trace(
+            "operation_preview.reconcile_enumeration",
+            enumeration_started,
+            serde_json::json!({
+                "rootId": root_id,
+                "scope": scope.to_string_lossy(),
+                "entries": count,
+                "metadataMs": metadata_elapsed.as_secs_f64() * 1000.0
+            }),
+        );
+        check_refresh_control(control)?;
         if !batch.is_empty() {
-            let mut db = connection
-                .lock()
-                .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
+            let db_lock_started = Instant::now();
+            let mut db = lock_targeted_connection(connection, control)?;
+            let db_lock_ms = db_lock_started.elapsed().as_secs_f64() * 1000.0;
+            let db_update_started = Instant::now();
             repository::upsert_entries(&mut db, scan_id, &batch)
                 .map_err(|_| "Atlas could not update the changed subtree index.".to_string())?;
+            crate::perf_trace(
+                "operation_preview.reconcile_database_batch",
+                db_update_started,
+                serde_json::json!({
+                    "rootId": root_id,
+                    "scope": scope.to_string_lossy(),
+                    "batchEntries": batch.len(),
+                    "lockWaitMs": db_lock_ms
+                }),
+            );
             batch.clear();
             repository::update_scan_progress(&db, scan_id, progress)
                 .map_err(|_| "Atlas could not save targeted-refresh progress.".to_string())?;
         }
-        let mut db = connection
-            .lock()
-            .map_err(|_| "Atlas's local database is temporarily unavailable.".to_string())?;
+        let db_lock_started = Instant::now();
+        let mut db = lock_targeted_connection(connection, control)?;
+        crate::perf_trace(
+            "operation_preview.reconcile_finish_lock",
+            db_lock_started,
+            serde_json::json!({
+                "rootId": root_id,
+                "scope": scope.to_string_lossy()
+            }),
+        );
+        let finish_started = Instant::now();
         repository::finish_targeted_refresh(&mut db, scan_id, &scope_key, progress).map_err(
             |_| "Atlas could not finish the changed-subtree reconciliation.".to_string(),
         )?;
+        crate::perf_trace(
+            "operation_preview.reconcile_finish_database",
+            finish_started,
+            serde_json::json!({
+                "rootId": root_id,
+                "scope": scope.to_string_lossy(),
+                "entries": count
+            }),
+        );
         Ok(count as u64)
     })();
     if result.is_err() {
-        if let Ok(mut db) = connection.lock() {
-            let _ = repository::finish_scan(
-                &mut db,
-                scan_id,
-                ScanOutcome::Failed,
-                progress,
-                result.as_ref().err().map(String::as_str),
-            );
-        }
+        finish_failed_targeted_scan(connection, scan_id, progress, result.as_ref().err());
     }
-    result.map(|entries_seen| TargetedRefreshResult {
+    let result = result.map(|entries_seen| TargetedRefreshResult {
         scan_id,
         entries_seen,
         scope_path_key: scope_key,
         dirty_scope_watermark,
-    })
+    });
+    crate::perf_trace(
+        "operation_preview.reconcile_total",
+        refresh_started,
+        serde_json::json!({
+            "rootId": root_id,
+            "scope": requested_path.to_string_lossy(),
+            "success": result.is_ok()
+        }),
+    );
+    result
+}
+
+fn finish_failed_targeted_scan(
+    connection: &Mutex<Connection>,
+    scan_id: i64,
+    progress: ScanProgress,
+    error: Option<&String>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match connection.try_lock() {
+            Ok(mut db) => {
+                let _ = repository::finish_scan(
+                    &mut db,
+                    scan_id,
+                    ScanOutcome::Failed,
+                    progress,
+                    error.map(String::as_str),
+                );
+                return;
+            }
+            Err(TryLockError::Poisoned(_)) => return,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(TryLockError::WouldBlock) => return,
+        }
+    }
+}
+
+fn lock_targeted_connection<'a>(
+    connection: &'a Mutex<Connection>,
+    control: Option<(&AtomicBool, Instant)>,
+) -> Result<MutexGuard<'a, Connection>, String> {
+    loop {
+        check_refresh_control(control)?;
+        match connection.try_lock() {
+            Ok(connection) => return Ok(connection),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err("Atlas's local database is temporarily unavailable.".into());
+            }
+            Err(TryLockError::WouldBlock) if control.is_none() => {
+                return connection
+                    .lock()
+                    .map_err(|_| "Atlas's local database is temporarily unavailable.".into());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn check_refresh_control(control: Option<(&AtomicBool, Instant)>) -> Result<(), String> {
+    if let Some((cancelled, deadline)) = control {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Folder reconciliation was cancelled. The index remains marked for reconciliation; retry before reviewing this operation.".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Folder reconciliation exceeded its time limit. The index remains marked for reconciliation; retry or run a selected-location scan before reviewing this operation.".into());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,6 +861,7 @@ mod tests {
             Mutex,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
+        time::Duration,
     };
 
     use rusqlite::Connection;
@@ -692,7 +872,7 @@ mod tests {
         scope::validate_selected_directory,
     };
 
-    use super::{run_scan, run_targeted_refresh};
+    use super::{run_scan, run_targeted_refresh, run_targeted_refresh_bounded};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(1);
 
@@ -882,6 +1062,55 @@ mod tests {
         assert!(
             !dirty_after_retry,
             "only the successfully reconciled scope should clear"
+        );
+    }
+
+    #[test]
+    fn cancelled_targeted_reconciliation_keeps_dirty_scope_blocking_operations() {
+        let fixture = TempFixture::new();
+        let root = fixture.root();
+        let watched = root.join("watched");
+        fs::create_dir(&watched).unwrap();
+        fs::write(watched.join("indexed.txt"), b"before").unwrap();
+        let (database, root_id) = database_for(&root);
+        let not_cancelled = AtomicBool::new(false);
+        scan(&database, root_id, &root, &[], &not_cancelled);
+        let scope_key = watched.to_string_lossy().replace('/', "\\").to_lowercase();
+        database.lock().unwrap().execute(
+            "INSERT INTO index_dirty_scopes(root_id,path_key,reason) VALUES(?1,?2,'test watcher change')",
+            rusqlite::params![root_id, scope_key],
+        ).unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let error = run_targeted_refresh_bounded(
+            &database,
+            root_id,
+            &watched,
+            &cancelled,
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(error.contains("cancelled"));
+        let dirty: bool = database.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_dirty_scopes WHERE root_id=?1 AND state='dirty' AND path_key=?2)",
+            rusqlite::params![root_id, scope_key],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(dirty, "cancellation must not clear unresolved index state");
+
+        let timed_out = AtomicBool::new(false);
+        let error =
+            run_targeted_refresh_bounded(&database, root_id, &watched, &timed_out, Duration::ZERO)
+                .unwrap_err();
+        assert!(error.contains("time limit"));
+        let dirty_after_timeout: bool = database.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_dirty_scopes WHERE root_id=?1 AND state='dirty' AND path_key=?2)",
+            rusqlite::params![root_id, scope_key],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(
+            dirty_after_timeout,
+            "timeout must keep unresolved state dirty"
         );
     }
 

@@ -43,20 +43,32 @@ pub struct RootScanStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EntryMetadata {
+    #[serde(alias = "entry_kind")]
     pub entry_kind: EntryKind,
+    #[serde(alias = "canonical_path")]
     pub canonical_path: String,
+    #[serde(alias = "path_key")]
     pub path_key: String,
+    #[serde(alias = "relative_path")]
     pub relative_path: String,
+    #[serde(alias = "parent_path_key")]
     pub parent_path_key: Option<String>,
     pub name: String,
     pub extension: Option<String>,
+    #[serde(alias = "size_bytes")]
     pub size_bytes: Option<i64>,
+    #[serde(alias = "created_at_ns")]
     pub created_at_ns: Option<i64>,
+    #[serde(alias = "modified_at_ns")]
     pub modified_at_ns: Option<i64>,
     pub attributes: i64,
+    #[serde(alias = "volume_id")]
     pub volume_id: Option<String>,
+    #[serde(alias = "file_id")]
     pub file_id: Option<Vec<u8>>,
+    #[serde(alias = "identity_kind")]
     pub identity_kind: Option<String>,
 }
 
@@ -558,7 +570,18 @@ pub fn finish_targeted_refresh(
             [scan_id],
         )?;
     }
-    let missing=transaction.execute("UPDATE indexed_entries SET entry_state='missing',updated_at_unix=unixepoch() WHERE root_id=?1 AND entry_state='present' AND (path_key=?2 OR substr(path_key,1,length(?2)+1)=?2||'\\') AND last_seen_scan_id<>?3 AND NOT EXISTS(SELECT 1 FROM root_exclusions x WHERE x.root_id=indexed_entries.root_id AND (indexed_entries.path_key=x.path_key OR substr(indexed_entries.path_key,1,length(x.path_key)+1)=x.path_key||'\\'))",params![root_id,scope_path_key,scan_id])? as u64;
+    let scope_base = scope_path_key.trim_end_matches('\\');
+    let scope_start = format!("{scope_base}\\");
+    let scope_end = format!("{scope_base}]");
+    let missing = transaction.execute(
+        "UPDATE indexed_entries SET entry_state='missing',updated_at_unix=unixepoch()
+         WHERE root_id=?1 AND entry_state='present'
+           AND (path_key=?2 OR (path_key>=?3 AND path_key<?4))
+           AND last_seen_scan_id<>?5
+           AND NOT EXISTS(SELECT 1 FROM root_exclusions x WHERE x.root_id=indexed_entries.root_id
+             AND (indexed_entries.path_key=x.path_key OR (indexed_entries.path_key>=x.path_key||'\\' AND indexed_entries.path_key<x.path_key||']')))",
+        params![root_id, scope_base, scope_start, scope_end, scan_id],
+    )? as u64;
     transaction.execute("UPDATE scan_runs SET state='partial',finished_at_unix=unixepoch(),coverage_complete=0,directories_discovered=?1,directories_visited=?2,files_visited=?3,entries_skipped=?4,access_errors=?5,entries_missing=?6,phase='complete',progress_updated_at_unix=unixepoch(),error_summary='Targeted filesystem change reconciliation; selected-root coverage remains partial.' WHERE scan_id=?7 AND state='running'",params![progress.directories_discovered,progress.directories_visited,progress.files_visited,progress.entries_skipped,progress.access_errors,missing,scan_id])?;
     if aggregate_ready {
         cleanup_scan_directory_usage_paths(&transaction, root_id, scan_id)?;
@@ -1148,22 +1171,49 @@ fn apply_missing_file_deltas(
     scan_id: i64,
     scope_path_key: Option<&str>,
 ) -> rusqlite::Result<bool> {
-    let mut statement = transaction.prepare(
-        "SELECT parent_path_key,COALESCE(SUM(size_bytes),0),COUNT(*) FROM indexed_entries
-         WHERE root_id=?1 AND entry_state='present' AND entry_kind='file' AND last_seen_scan_id<>?2
-           AND (?3 IS NULL OR path_key=?3 OR substr(path_key,1,length(?3)+1)=?3||'\\')
-         GROUP BY parent_path_key",
-    )?;
-    let deltas = statement
-        .query_map(params![root_id, scan_id, scope_path_key], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
+    let deltas = if let Some(scope) = scope_path_key {
+        let scope_base = scope.trim_end_matches('\\');
+        let scope_start = format!("{scope_base}\\");
+        let scope_end = format!("{scope_base}]");
+        let mut statement = transaction.prepare(
+            "SELECT parent_path_key,COALESCE(SUM(size_bytes),0),COUNT(*) FROM (
+               SELECT parent_path_key,size_bytes FROM indexed_entries
+               WHERE root_id=?1 AND entry_state='present' AND entry_kind='file' AND last_seen_scan_id<>?2 AND path_key=?3
+               UNION ALL
+               SELECT parent_path_key,size_bytes FROM indexed_entries
+               WHERE root_id=?1 AND entry_state='present' AND entry_kind='file' AND last_seen_scan_id<>?2 AND path_key>=?4 AND path_key<?5
+             ) GROUP BY parent_path_key",
+        )?;
+        let rows = statement
+            .query_map(
+                params![root_id, scan_id, scope_base, scope_start, scope_end],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    } else {
+        let mut statement = transaction.prepare(
+            "SELECT parent_path_key,COALESCE(SUM(size_bytes),0),COUNT(*) FROM indexed_entries
+             WHERE root_id=?1 AND entry_state='present' AND entry_kind='file' AND last_seen_scan_id<>?2
+             GROUP BY parent_path_key",
+        )?;
+        let rows = statement
+            .query_map(params![root_id, scan_id], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
     for (parent, bytes, files) in deltas {
         let Some(parent) = parent else {
             return Ok(false);

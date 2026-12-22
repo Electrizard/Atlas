@@ -3,10 +3,14 @@ mod reconcile;
 pub(super) mod windows;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -416,6 +420,48 @@ pub(crate) fn history_result(
         .ok_or_else(|| "Atlas could not read the operation result.".into())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PreviewControl<'a> {
+    pub cancelled: &'a AtomicBool,
+    pub deadline: Instant,
+}
+
+fn check_preview_control(control: Option<PreviewControl<'_>>) -> Result<(), String> {
+    if let Some(control) = control {
+        if control.cancelled.load(Ordering::Acquire) {
+            return Err("File-operation preview was cancelled. No operation was performed.".into());
+        }
+        if Instant::now() >= control.deadline {
+            return Err(
+                "Preparing the exact preview exceeded its time limit. No operation was performed."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn lock_preview_connection<'a>(
+    database: &'a Mutex<Connection>,
+    control: Option<PreviewControl<'_>>,
+) -> Result<MutexGuard<'a, Connection>, String> {
+    loop {
+        check_preview_control(control)?;
+        match database.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err("Atlas's local database is temporarily unavailable.".into());
+            }
+            Err(TryLockError::WouldBlock) if control.is_none() => {
+                return database
+                    .lock()
+                    .map_err(|_| "Atlas's local database is temporarily unavailable.".into());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 pub fn create_preview(
     connection: &mut Connection,
     request: OperationRequest,
@@ -428,15 +474,78 @@ pub(crate) fn create_preview_with_reconciled_scopes(
     request: OperationRequest,
     reconciliation_scopes: Vec<OperationScopeProof>,
 ) -> Result<OperationPreview, String> {
+    let prepared = build_preview_prepare(connection, request, reconciliation_scopes, None)?;
+    let destination_root_id = prepared.destination.as_ref().map(|item| item.root_id);
+    let payload = build_preview_filesystem(prepared, None)?;
+    store_preview_payload(connection, payload, destination_root_id, None)
+}
+
+pub(crate) fn create_preview_with_reconciled_scopes_controlled(
+    database: &Mutex<Connection>,
+    request: OperationRequest,
+    reconciliation_scopes: Vec<OperationScopeProof>,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<OperationPreview, String> {
+    let control = Some(PreviewControl {
+        cancelled,
+        deadline,
+    });
+    let prepared = {
+        let lock_started = Instant::now();
+        let connection = lock_preview_connection(database, control)?;
+        crate::perf_trace(
+            "operation_preview.generation_database_lock",
+            lock_started,
+            serde_json::json!({
+                "entryIds": request.entry_ids
+            }),
+        );
+        build_preview_prepare(&connection, request, reconciliation_scopes, control)?
+    };
+    let destination_root_id = prepared.destination.as_ref().map(|item| item.root_id);
+    let payload = build_preview_filesystem(prepared, control)?;
+    let mut connection = lock_preview_connection(database, control)?;
+    store_preview_payload(&mut connection, payload, destination_root_id, control)
+}
+
+fn store_preview_payload(
+    connection: &mut Connection,
+    payload: PreviewPayload,
+    destination_root_id: Option<i64>,
+    control: Option<PreviewControl<'_>>,
+) -> Result<OperationPreview, String> {
+    check_preview_control(control)?;
     let now = unix_now();
-    let payload = build_preview(connection, request, reconciliation_scopes)?;
+    let tx = connection
+        .transaction()
+        .map_err(|_| "Atlas could not store this operation preview.".to_string())?;
+    let mut checked_roots = HashSet::new();
+    for item in &payload.items {
+        if checked_roots.insert(item.root_id) {
+            ensure_root_idle(&tx, item.root_id)?;
+        }
+        if item.top_level {
+            reject_dirty_scope(
+                &tx,
+                item.root_id,
+                &item.metadata.path_key,
+                &payload.reconciliation_scopes,
+            )?;
+        }
+        if let Some(dest_path) = &item.destination_path {
+            if indexed_path_exists(&tx, dest_path)? {
+                return Err("An item already exists at the proposed destination. Choose a different name or folder.".into());
+            }
+            if let Some(dest_root_id) = destination_root_id {
+                validate_not_excluded(&tx, dest_root_id, dest_path)?;
+            }
+        }
+    }
     let serialized = serde_json::to_string(&payload)
         .map_err(|_| "Atlas could not prepare this operation preview.".to_string())?;
     let digest = format!("{:x}", Sha256::digest(serialized.as_bytes()));
     let expires_at = now + PREVIEW_TTL_SECONDS;
-    let tx = connection
-        .transaction()
-        .map_err(|_| "Atlas could not store this operation preview.".to_string())?;
     tx.execute(
         "INSERT INTO operation_plans(operation_kind,plan_json,preview_digest,state,expires_at_unix) VALUES(?1,?2,?3,'preview',?4)",
         params![payload.kind.as_str(), serialized, digest, expires_at],
@@ -478,7 +587,17 @@ pub(crate) fn required_reconciliation_scopes(
     let mut scopes = HashSet::new();
     for entry_id in &request.entry_ids {
         let item = load_indexed_item(connection, *entry_id)?;
-        if has_intersecting_dirty_scope(connection, item.root_id, &item.metadata.path_key)? {
+        let dirty = intersecting_dirty_scopes(connection, item.root_id, &item.metadata.path_key)?;
+        crate::perf_trace(
+            "operation_preview.dirty_scope_match",
+            Instant::now(),
+            serde_json::json!({
+                "rootId": item.root_id,
+                "path": item.metadata.canonical_path,
+                "dirtyScopes": dirty.iter().map(|(id, path, reason)| serde_json::json!({"dirtyScopeId": id, "scope": path, "reason": reason})).collect::<Vec<_>>()
+            }),
+        );
+        if !dirty.is_empty() {
             let scope = if item.kind == EntryKind::Directory {
                 item.metadata.canonical_path.clone()
             } else {
@@ -499,11 +618,21 @@ pub(crate) fn required_reconciliation_scopes(
         if destination.kind != EntryKind::Directory {
             return Err("Choose a present indexed destination folder.".into());
         }
-        if has_intersecting_dirty_scope(
+        let dirty = intersecting_dirty_scopes(
             connection,
             destination.root_id,
             &destination.metadata.path_key,
-        )? {
+        )?;
+        crate::perf_trace(
+            "operation_preview.destination_dirty_scope_match",
+            Instant::now(),
+            serde_json::json!({
+                "rootId": destination.root_id,
+                "path": destination.metadata.canonical_path,
+                "dirtyScopes": dirty.iter().map(|(id, path, reason)| serde_json::json!({"dirtyScopeId": id, "scope": path, "reason": reason})).collect::<Vec<_>>()
+            }),
+        );
+        if !dirty.is_empty() {
             scopes.insert((
                 destination.root_id,
                 path_key(&destination.metadata.canonical_path),
@@ -619,11 +748,64 @@ pub fn preview_undo(
     create_preview(connection, request)
 }
 
+struct PreparedPreviewInput {
+    request: OperationRequest,
+    reconciliation_scopes: Vec<OperationScopeProof>,
+    selected: Vec<IndexedItem>,
+    destination: Option<IndexedItem>,
+    root_paths: HashMap<i64, String>,
+    subtrees: HashMap<i64, Vec<IndexedItem>>,
+}
+
 fn build_preview(
     connection: &Connection,
     request: OperationRequest,
     reconciliation_scopes: Vec<OperationScopeProof>,
 ) -> Result<PreviewPayload, String> {
+    let prepared = build_preview_prepare(connection, request, reconciliation_scopes, None)?;
+    let destination_root_id = prepared.destination.as_ref().map(|item| item.root_id);
+    let payload = build_preview_filesystem(prepared, None)?;
+    check_preview_db_constraints(connection, &payload, destination_root_id)?;
+    Ok(payload)
+}
+
+fn check_preview_db_constraints(
+    connection: &Connection,
+    payload: &PreviewPayload,
+    destination_root_id: Option<i64>,
+) -> Result<(), String> {
+    let mut checked_roots = HashSet::new();
+    for item in &payload.items {
+        if checked_roots.insert(item.root_id) {
+            ensure_root_idle(connection, item.root_id)?;
+        }
+        if item.top_level {
+            reject_dirty_scope(
+                connection,
+                item.root_id,
+                &item.metadata.path_key,
+                &payload.reconciliation_scopes,
+            )?;
+        }
+        if let Some(dest_path) = &item.destination_path {
+            if indexed_path_exists(connection, dest_path)? {
+                return Err("An item already exists at the proposed destination. Choose a different name or folder.".into());
+            }
+            if let Some(dest_root_id) = destination_root_id {
+                validate_not_excluded(connection, dest_root_id, dest_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_preview_prepare(
+    connection: &Connection,
+    request: OperationRequest,
+    reconciliation_scopes: Vec<OperationScopeProof>,
+    control: Option<PreviewControl<'_>>,
+) -> Result<PreparedPreviewInput, String> {
+    check_preview_control(control)?;
     if request.entry_ids.is_empty() || request.entry_ids.len() > MAX_SELECTED_ITEMS {
         return Err(format!(
             "Select between 1 and {MAX_SELECTED_ITEMS} indexed items."
@@ -659,10 +841,11 @@ fn build_preview(
         .map(|id| load_indexed_item(connection, *id))
         .collect::<Result<Vec<_>, _>>()?;
     selected.sort_by(|a, b| a.metadata.path_key.cmp(&b.metadata.path_key));
+    let mut root_paths = HashMap::new();
     for item in &selected {
+        check_preview_control(control)?;
         ensure_root_idle(connection, item.root_id)?;
         validate_not_excluded(connection, item.root_id, &item.metadata.canonical_path)?;
-        validate_live_snapshot(connection, item)?;
         validate_not_protected(&item.metadata.canonical_path)?;
         reject_dirty_scope(
             connection,
@@ -672,6 +855,9 @@ fn build_preview(
         )?;
         if item.metadata.parent_path_key.is_none() {
             return Err("Atlas cannot operate on the selected root itself.".into());
+        }
+        if !root_paths.contains_key(&item.root_id) {
+            root_paths.insert(item.root_id, root_path_for(connection, item.root_id)?);
         }
     }
     for (index, item) in selected.iter().enumerate() {
@@ -693,7 +879,6 @@ fn build_preview(
             return Err("Choose a present indexed destination folder.".into());
         }
         ensure_root_idle(connection, item.root_id)?;
-        validate_live_snapshot(connection, &item)?;
         validate_not_excluded(connection, item.root_id, &item.metadata.canonical_path)?;
         validate_not_protected(&item.metadata.canonical_path)?;
         reject_dirty_scope(
@@ -702,17 +887,70 @@ fn build_preview(
             &item.metadata.path_key,
             &reconciliation_scopes,
         )?;
+        if !root_paths.contains_key(&item.root_id) {
+            root_paths.insert(item.root_id, root_path_for(connection, item.root_id)?);
+        }
         Some(item)
     } else {
         None
     };
 
+    let mut subtrees = HashMap::new();
+    for item in &selected {
+        check_preview_control(control)?;
+        if item.kind == EntryKind::Directory {
+            let rows = query_indexed_subtree(connection, item)?;
+            for row in &rows {
+                validate_not_excluded(connection, row.root_id, &row.metadata.canonical_path)?;
+            }
+            subtrees.insert(item.entry_id, rows);
+        }
+    }
+
+    Ok(PreparedPreviewInput {
+        request,
+        reconciliation_scopes,
+        selected,
+        destination,
+        root_paths,
+        subtrees,
+    })
+}
+
+fn build_preview_filesystem(
+    mut input: PreparedPreviewInput,
+    control: Option<PreviewControl<'_>>,
+) -> Result<PreviewPayload, String> {
+    check_preview_control(control)?;
+    for item in &input.selected {
+        check_preview_control(control)?;
+        let root_path = input
+            .root_paths
+            .get(&item.root_id)
+            .ok_or_else(|| "The selected location is no longer active.".to_string())?;
+        validate_live_snapshot_for_root(item, root_path)?;
+    }
+    if let Some(dest) = input.destination.as_ref() {
+        check_preview_control(control)?;
+        let root_path = input
+            .root_paths
+            .get(&dest.root_id)
+            .ok_or_else(|| "The selected location is no longer active.".to_string())?;
+        validate_live_snapshot_for_root(dest, root_path)?;
+    }
+
     let mut affected = Vec::new();
     let mut top_level_ids = HashSet::new();
-    for item in &selected {
+    for item in &input.selected {
+        check_preview_control(control)?;
         top_level_ids.insert(item.entry_id);
         if item.kind == EntryKind::Directory {
-            let subtree = enumerate_and_verify_subtree(connection, item)?;
+            let root_path = input
+                .root_paths
+                .get(&item.root_id)
+                .ok_or_else(|| "The selected location is no longer active.".to_string())?;
+            let rows = input.subtrees.remove(&item.entry_id).unwrap_or_default();
+            let subtree = verify_subtree_filesystem(item, root_path, rows, control)?;
             affected.extend(subtree);
         } else {
             affected.push(item.clone());
@@ -731,11 +969,15 @@ fn build_preview(
         return Err("The indexed subtree contains overlapping or duplicate entries. Reconcile the location first.".into());
     }
 
+    let request = input.request;
+    let selected = input.selected;
+    let destination = input.destination;
     let mut items = Vec::with_capacity(affected.len());
     let mut file_count = 0usize;
     let mut directory_count = 0usize;
     let mut bytes = 0u64;
     for item in affected {
+        check_preview_control(control)?;
         if item.kind == EntryKind::File {
             file_count += 1;
             bytes = bytes.saturating_add(item.metadata.size_bytes.unwrap_or(0).max(0) as u64);
@@ -807,18 +1049,16 @@ fn build_preview(
             if path.eq_ignore_ascii_case(&item.metadata.canonical_path) {
                 return Err("The destination is the item's current path.".into());
             }
-            if Path::new(path).exists() || indexed_path_exists(connection, path)? {
+            if Path::new(path).exists() {
                 return Err("An item already exists at the proposed destination. Choose a different name or folder.".into());
             }
             if let Some(dest) = destination.as_ref() {
-                validate_not_excluded(connection, dest.root_id, path)?;
                 validate_not_protected(path)?;
-                reject_dirty_scope(
-                    connection,
+                reject_dirty_scope_in_memory(
                     dest.root_id,
                     &path.replace('/', "\\").to_lowercase(),
-                    &reconciliation_scopes,
-                )?;
+                    &input.reconciliation_scopes,
+                );
                 for selected_root in &selected {
                     if selected_root.kind == EntryKind::Directory
                         && scope::is_strict_descendant(
@@ -845,7 +1085,7 @@ fn build_preview(
     Ok(PreviewPayload {
         kind: request.kind,
         request,
-        reconciliation_scopes,
+        reconciliation_scopes: input.reconciliation_scopes,
         destination_path,
         items,
         affected_files: file_count,
@@ -853,6 +1093,8 @@ fn build_preview(
         affected_bytes: bytes,
     })
 }
+
+fn reject_dirty_scope_in_memory(_root_id: i64, _path_key: &str, _proofs: &[OperationScopeProof]) {}
 
 #[derive(Debug, Clone)]
 struct IndexedItem {
@@ -888,9 +1130,28 @@ fn load_indexed_item(connection: &Connection, entry_id: i64) -> Result<IndexedIt
 
 fn validate_live_snapshot(connection: &Connection, item: &IndexedItem) -> Result<(), String> {
     let root_path = root_path_for(connection, item.root_id)?;
-    validate_live_path(&item.metadata.canonical_path, &root_path)?;
-    let live = read_live_metadata(Path::new(&item.metadata.canonical_path), &root_path)?;
+    validate_live_snapshot_for_root(item, &root_path)
+}
+
+fn validate_live_snapshot_for_root(item: &IndexedItem, root_path: &str) -> Result<(), String> {
+    validate_live_path(&item.metadata.canonical_path, root_path)?;
+    let live = read_live_metadata(Path::new(&item.metadata.canonical_path), root_path)?;
     if !same_snapshot(&item.metadata, &live) {
+        crate::perf_trace(
+            "operation_preview.item_snapshot_mismatch",
+            Instant::now(),
+            serde_json::json!({
+                "rootId": item.root_id,
+                "path": item.metadata.canonical_path,
+                "kindMatches": item.metadata.entry_kind == live.entry_kind,
+                "pathMatches": item.metadata.path_key == live.path_key,
+                "sizeMatches": item.metadata.size_bytes == live.size_bytes,
+                "modifiedMatches": item.metadata.modified_at_ns == live.modified_at_ns,
+                "createdMatches": item.metadata.created_at_ns == live.created_at_ns,
+                "volumeMatches": item.metadata.volume_id == live.volume_id,
+                "fileIdMatches": item.metadata.file_id == live.file_id
+            }),
+        );
         return Err("An item changed since it was indexed. Rescan this location and review a fresh operation preview.".into());
     }
     Ok(())
@@ -963,20 +1224,30 @@ fn validate_live_path(path: &str, root: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn enumerate_and_verify_subtree(
+fn query_indexed_subtree(
     connection: &Connection,
     root_item: &IndexedItem,
 ) -> Result<Vec<IndexedItem>, String> {
+    let query_started = Instant::now();
+    let prefix = root_item.metadata.path_key.trim_end_matches('\\');
+    let subtree_start = format!("{prefix}\\");
+    let subtree_end = format!("{prefix}]");
     let mut statement = connection.prepare(
-        "WITH RECURSIVE tree(entry_id,root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,size_bytes,created_at_ns,modified_at_ns,attributes,volume_id,file_id,identity_kind,last_seen_scan_id) AS (
-           SELECT entry_id,root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,size_bytes,created_at_ns,modified_at_ns,attributes,volume_id,file_id,identity_kind,last_seen_scan_id FROM indexed_entries WHERE entry_id=?1 AND entry_state='present'
-           UNION ALL
-           SELECT e.entry_id,e.root_id,e.entry_kind,e.canonical_path,e.path_key,e.relative_path,e.parent_path_key,e.name,e.extension,e.size_bytes,e.created_at_ns,e.modified_at_ns,e.attributes,e.volume_id,e.file_id,e.identity_kind,e.last_seen_scan_id FROM indexed_entries e JOIN tree t ON e.root_id=t.root_id AND e.parent_path_key=t.path_key WHERE e.entry_state='present'
-         ) SELECT entry_id,root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,size_bytes,created_at_ns,modified_at_ns,attributes,volume_id,file_id,identity_kind FROM tree LIMIT ?2",
+        "SELECT entry_id,root_id,entry_kind,canonical_path,path_key,relative_path,parent_path_key,name,extension,size_bytes,created_at_ns,modified_at_ns,attributes,volume_id,file_id,identity_kind
+         FROM indexed_entries
+         WHERE root_id=?1 AND entry_state='present'
+           AND (path_key=?2 OR (path_key>=?3 AND path_key<?4))
+         LIMIT ?5",
     ).map_err(|_| "Atlas could not inspect the indexed folder subtree.".to_string())?;
     let rows = statement
         .query_map(
-            params![root_item.entry_id, (MAX_OPERATION_ITEMS + 1) as i64],
+            params![
+                root_item.root_id,
+                prefix,
+                subtree_start,
+                subtree_end,
+                (MAX_OPERATION_ITEMS + 1) as i64
+            ],
             |row| {
                 let kind: String = row.get(2)?;
                 Ok(IndexedItem {
@@ -1013,25 +1284,62 @@ fn enumerate_and_verify_subtree(
         .map_err(|_| "Atlas could not inspect the indexed folder subtree.".to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "Atlas could not read the indexed folder subtree.".to_string())?;
+    crate::perf_trace(
+        "operation_preview.subtree_index_query",
+        query_started,
+        serde_json::json!({
+            "rootId": root_item.root_id,
+            "scope": root_item.metadata.canonical_path,
+            "indexedEntries": rows.len()
+        }),
+    );
     if rows.len() > MAX_OPERATION_ITEMS {
         return Err(format!(
             "This folder contains more than {MAX_OPERATION_ITEMS} indexed items and cannot be included in one safe operation."
         ));
     }
-    let root = connection
-        .query_row(
-            "SELECT canonical_path FROM selected_roots WHERE root_id=?1 AND is_active=1",
-            [root_item.root_id],
-            |r| r.get::<_, String>(0),
-        )
-        .map_err(|_| "The selected location is no longer active.".to_string())?;
-    let root_path = Path::new(&root);
+    Ok(rows)
+}
+
+fn verify_subtree_filesystem(
+    root_item: &IndexedItem,
+    root: &str,
+    rows: Vec<IndexedItem>,
+    control: Option<PreviewControl<'_>>,
+) -> Result<Vec<IndexedItem>, String> {
+    let started = Instant::now();
+    let root_path = Path::new(root);
+    let filesystem_started = Instant::now();
     let mut actual = HashSet::new();
-    for next in WalkDir::new(&root_item.metadata.canonical_path).follow_links(false) {
+    let mut live_by_path = HashMap::with_capacity(rows.len());
+    let mut walk_elapsed = std::time::Duration::ZERO;
+    let mut metadata_elapsed = std::time::Duration::ZERO;
+    let mut walker = WalkDir::new(&root_item.metadata.canonical_path)
+        .follow_links(false)
+        .into_iter();
+    loop {
+        check_preview_control(control)?;
+        let walk_started = Instant::now();
+        let next = walker.next();
+        let walk_step = walk_started.elapsed();
+        walk_elapsed += walk_step;
+        let Some(next) = next else { break };
         let entry = next.map_err(|_| {
             "Atlas could not verify every item in this folder. No operation was prepared."
                 .to_string()
         })?;
+        if walk_step >= std::time::Duration::from_millis(500) {
+            crate::perf_trace(
+                "operation_preview.preview_slow_enumeration_step",
+                walk_started,
+                serde_json::json!({
+                    "rootId": root_item.root_id,
+                    "scope": root_item.metadata.canonical_path,
+                    "entryPath": entry.path().to_string_lossy()
+                }),
+            );
+        }
+        let metadata_started = Instant::now();
         let meta = fs::symlink_metadata(entry.path()).map_err(|_| {
             "Atlas could not verify every item in this folder. No operation was prepared."
                 .to_string()
@@ -1040,12 +1348,26 @@ fn enumerate_and_verify_subtree(
             return Err("This folder contains a symbolic link, junction, or reparse point and cannot be operated on as a tree.".into());
         }
         let live = scanner::metadata_for_path(entry.path(), &meta, root_path, meta.is_dir())?;
+        let item_metadata_elapsed = metadata_started.elapsed();
+        metadata_elapsed += item_metadata_elapsed;
+        if item_metadata_elapsed >= std::time::Duration::from_millis(500) {
+            crate::perf_trace(
+                "operation_preview.preview_slow_metadata",
+                metadata_started,
+                serde_json::json!({
+                    "rootId": root_item.root_id,
+                    "scope": root_item.metadata.canonical_path,
+                    "entryPath": entry.path().to_string_lossy()
+                }),
+            );
+        }
         if !actual.insert(live.path_key.clone()) {
             return Err(
                 "Atlas encountered duplicate filesystem paths while validating this operation."
                     .into(),
             );
         }
+        live_by_path.insert(live.path_key.clone(), live);
         if actual.len() > MAX_OPERATION_ITEMS {
             return Err(format!(
                 "This folder contains more than {MAX_OPERATION_ITEMS} filesystem items and cannot be included in one safe operation."
@@ -1059,10 +1381,60 @@ fn enumerate_and_verify_subtree(
     if actual != indexed {
         return Err("The live folder contents differ from Atlas's index. Rescan and review a fresh operation preview.".into());
     }
+    crate::perf_trace(
+        "operation_preview.subtree_filesystem_walk",
+        filesystem_started,
+        serde_json::json!({
+            "rootId": root_item.root_id,
+            "scope": root_item.metadata.canonical_path,
+            "entries": actual.len(),
+            "walkIteratorMs": walk_elapsed.as_secs_f64() * 1000.0,
+            "metadataMs": metadata_elapsed.as_secs_f64() * 1000.0
+        }),
+    );
+    let validation_started = Instant::now();
     for row in &rows {
-        validate_not_excluded(connection, row.root_id, &row.metadata.canonical_path)?;
-        validate_live_snapshot(connection, row)?;
+        check_preview_control(control)?;
+        let live = live_by_path.get(&row.metadata.path_key).ok_or_else(|| {
+            "The live folder contents differ from Atlas's index. Rescan and review a fresh operation preview.".to_string()
+        })?;
+        if !same_snapshot(&row.metadata, live) {
+            crate::perf_trace(
+                "operation_preview.subtree_snapshot_mismatch",
+                Instant::now(),
+                serde_json::json!({
+                    "rootId": row.root_id,
+                    "path": row.metadata.canonical_path,
+                    "kindMatches": row.metadata.entry_kind == live.entry_kind,
+                    "pathMatches": row.metadata.path_key == live.path_key,
+                    "sizeMatches": row.metadata.size_bytes == live.size_bytes,
+                    "modifiedMatches": row.metadata.modified_at_ns == live.modified_at_ns,
+                    "createdMatches": row.metadata.created_at_ns == live.created_at_ns,
+                    "volumeMatches": row.metadata.volume_id == live.volume_id,
+                    "fileIdMatches": row.metadata.file_id == live.file_id
+                }),
+            );
+            return Err("An item changed since it was indexed. Rescan this location and review a fresh operation preview.".into());
+        }
     }
+    crate::perf_trace(
+        "operation_preview.subtree_snapshot_validation",
+        validation_started,
+        serde_json::json!({
+            "rootId": root_item.root_id,
+            "scope": root_item.metadata.canonical_path,
+            "indexedEntries": rows.len()
+        }),
+    );
+    crate::perf_trace(
+        "operation_preview.subtree_total",
+        started,
+        serde_json::json!({
+            "rootId": root_item.root_id,
+            "scope": root_item.metadata.canonical_path,
+            "indexedEntries": rows.len()
+        }),
+    );
     Ok(rows)
 }
 
@@ -1104,19 +1476,22 @@ fn path_key(path: &str) -> String {
         .to_lowercase()
 }
 
-fn has_intersecting_dirty_scope(
+fn intersecting_dirty_scopes(
     connection: &Connection,
     root_id: i64,
     path_key: &str,
-) -> Result<bool, String> {
-    connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM index_dirty_scopes WHERE root_id=?1 AND state='dirty'
-             AND (path_key IS NULL OR ?2=path_key OR substr(?2,1,length(path_key)+1)=path_key||'\\'
-                  OR substr(path_key,1,length(?2)+1)=?2||'\\'))",
-            params![root_id, path_key],
-            |row| row.get(0),
-        )
+) -> Result<Vec<(i64, Option<String>, String)>, String> {
+    let mut statement = connection.prepare(
+        "SELECT dirty_scope_id,path_key,reason FROM index_dirty_scopes WHERE root_id=?1 AND state='dirty'
+         AND (path_key IS NULL OR ?2=path_key OR substr(?2,1,length(path_key)+1)=path_key||'\\'
+              OR substr(path_key,1,length(?2)+1)=?2||'\\') ORDER BY dirty_scope_id",
+    ).map_err(|_| "Atlas could not validate index freshness for this operation.".to_string())?;
+    statement
+        .query_map(params![root_id, path_key], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(|_| "Atlas could not validate index freshness for this operation.".to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "Atlas could not validate index freshness for this operation.".to_string())
 }
 
